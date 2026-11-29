@@ -145,20 +145,31 @@ router.post('/', async (req, res, next) => {
     try {
         const {
             codigo, nombre, descripcion, imagen, categoria_id, unidad_medida,
-            precio_compra, precio_venta, precio_5kg, precio_10kg, precio_25kg, precio_30kg, stock_minimo
+            precio_compra, precio_venta, precio_5kg, precio_10kg, precio_25kg, precio_30kg, stock_minimo,
+            destacado_carrusel = false, badge_carrusel = '🔥 OFERTA', orden_carrusel = null, precio_oferta = null
         } = req.body;
         if (!nombre) return res.status(400).json({ error: 'nombre es requerido.' });
+
+        const esDestacado = Boolean(destacado_carrusel);
+        let ordenFinal = orden_carrusel !== null && orden_carrusel !== undefined ? Number(orden_carrusel) || 0 : 0;
+        if (esDestacado && (orden_carrusel === null || orden_carrusel === undefined)) {
+            const maxOrdenRes = await db.one('SELECT COALESCE(MAX(orden_carrusel), 0) as max_orden FROM productos WHERE destacado_carrusel = true');
+            ordenFinal = Number(maxOrdenRes?.max_orden || 0) + 1;
+        }
 
         const { row } = await db.run(`
             INSERT INTO productos (
                 codigo, nombre, descripcion, imagen, categoria_id, unidad_medida,
                 precio_compra, precio_venta, precio_5kg, precio_10kg, precio_25kg, precio_30kg,
-                stock_minimo, stock_actual, modificado_en_app, updated_at, origen_datos
-            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, 0, true, NOW(), 'app')
+                stock_minimo, stock_actual,
+                destacado_carrusel, badge_carrusel, orden_carrusel, precio_oferta,
+                modificado_en_app, updated_at, origen_datos
+            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, 0, $14, $15, $16, $17, true, NOW(), 'app')
             RETURNING id
         `, [
             codigo || null, nombre, descripcion || null, imagen || null, categoria_id || null, unidad_medida || 'kg',
-            precio_compra || 0, precio_venta || 0, precio_5kg || 0, precio_10kg || 0, precio_25kg || 0, precio_30kg || 0, stock_minimo || 0
+            precio_compra || 0, precio_venta || 0, precio_5kg || 0, precio_10kg || 0, precio_25kg || 0, precio_30kg || 0, stock_minimo || 0,
+            esDestacado, badge_carrusel || '🔥 OFERTA', ordenFinal, precio_oferta ? Number(precio_oferta) : null
         ]);
 
         const nuevoProd = await db.one('SELECT * FROM productos WHERE id = $1', [row.id]);

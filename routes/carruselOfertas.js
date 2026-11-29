@@ -2,6 +2,7 @@ const express = require('express');
 const db = require('../db/pool');
 const { requireAuth } = require('../middleware/auth');
 const AuditService = require('../services/auditService');
+const { emitirEventoDeposito } = require('../socket');
 
 const router = express.Router();
 
@@ -33,7 +34,7 @@ router.get('/public', async (req, res, next) => {
             ORDER BY p.orden_carrusel ASC, p.id ASC
         `;
         const items = await db.all(sql);
-        res.setHeader('Cache-Control', 'public, max-age=60, stale-while-revalidate=300');
+        res.setHeader('Cache-Control', 'public, max-age=10, stale-while-revalidate=30');
         res.json(items);
     } catch (err) { next(err); }
 });
@@ -43,6 +44,7 @@ router.use(requireAuth);
 // Listar todos los productos en el carrusel de ofertas
 router.get('/', async (req, res, next) => {
     try {
+        res.set('Cache-Control', 'no-store, no-cache, must-revalidate, private');
         const sql = `
             SELECT 
                 p.id,
@@ -79,6 +81,7 @@ router.get('/', async (req, res, next) => {
 // Buscar productos disponibles en el catálogo para agregarlos al carrusel
 router.get('/disponibles', async (req, res, next) => {
     try {
+        res.set('Cache-Control', 'no-store, no-cache, must-revalidate, private');
         const q = (req.query.q || '').trim();
         let sql = `
             SELECT 
@@ -108,7 +111,7 @@ router.get('/disponibles', async (req, res, next) => {
             params.push(`%${q}%`, `%${q}%`);
             sql += ` AND (p.nombre ILIKE $${params.length - 1} OR p.codigo ILIKE $${params.length})`;
         }
-        sql += ` ORDER BY p.destacado_carrusel DESC, p.nombre ASC LIMIT 50`;
+        sql += ` ORDER BY p.destacado_carrusel ASC, p.updated_at DESC NULLS LAST, p.id DESC LIMIT 200`;
         const items = await db.all(sql, params);
         res.json(items);
     } catch (err) { next(err); }
@@ -147,6 +150,7 @@ router.post('/agregar', async (req, res, next) => {
         }).catch(() => {});
 
         const actualizado = await db.one('SELECT * FROM productos WHERE id = $1', [producto_id]);
+        emitirEventoDeposito('productos_actualizados', { origen: 'carrusel', producto_id });
         res.json({ ok: true, producto: actualizado });
     } catch (err) { next(err); }
 });
@@ -172,6 +176,7 @@ router.post('/quitar', async (req, res, next) => {
             entidad_id: producto_id
         }).catch(() => {});
 
+        emitirEventoDeposito('productos_actualizados', { origen: 'carrusel', producto_id });
         res.json({ ok: true });
     } catch (err) { next(err); }
 });
@@ -200,6 +205,7 @@ router.put('/:id', async (req, res, next) => {
             RETURNING *
         `, [nuevoDestacado, nuevoBadge, nuevoOrden, nuevoPrecioOferta, req.params.id]);
 
+        emitirEventoDeposito('productos_actualizados', { origen: 'carrusel', producto_id: req.params.id });
         res.json(row || await db.one('SELECT * FROM productos WHERE id = $1', [req.params.id]));
     } catch (err) { next(err); }
 });
@@ -221,6 +227,7 @@ router.post('/reordenar', async (req, res, next) => {
             }
         });
 
+        emitirEventoDeposito('productos_actualizados', { origen: 'carrusel' });
         res.json({ ok: true, mensaje: 'Orden actualizado correctamente.' });
     } catch (err) { next(err); }
 });
