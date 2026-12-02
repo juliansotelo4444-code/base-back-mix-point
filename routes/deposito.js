@@ -31,18 +31,25 @@ router.get('/kanban', async (req, res, next) => {
                 r.datos_despacho,
                 r.observaciones,
                 r.operario_asignado_id,
+                r.repartidor_asignado_id,
+                COALESCE(r.lat, c.lat) as lat,
+                COALESCE(r.lng, c.lng) as lng,
                 r.created_at,
                 c.id as cliente_id,
                 c.razon_social as cliente_nombre,
                 c.telefono as cliente_telefono,
+                c.direccion as cliente_direccion,
                 c.localidad as cliente_localidad,
                 u.nombre as operario_nombre,
                 u.email as operario_email,
+                rep.nombre as repartidor_nombre,
+                rep.email as repartidor_email,
                 (SELECT COUNT(*) FROM remito_items ri WHERE ri.remito_id = r.id) as items_cantidad,
                 (SELECT COALESCE(SUM(ri.cantidad), 0) FROM remito_items ri WHERE ri.remito_id = r.id) as total_unidades
             FROM remitos r
             JOIN clientes c ON c.id = r.cliente_id
             LEFT JOIN usuarios u ON u.id = r.operario_asignado_id
+            LEFT JOIN usuarios rep ON rep.id = r.repartidor_asignado_id
             WHERE r.estado NOT IN ('facturado', 'cancelado', 'anulado')
             ORDER BY r.fecha ASC, r.id ASC
         `;

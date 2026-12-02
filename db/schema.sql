@@ -600,4 +600,18 @@ ALTER TABLE pedidos_web ADD COLUMN IF NOT EXISTS cupon_codigo TEXT;
 ALTER TABLE pedidos_web ADD COLUMN IF NOT EXISTS descuento_monto NUMERIC NOT NULL DEFAULT 0;
 ALTER TABLE pedidos_web ADD COLUMN IF NOT EXISTS updated_at TIMESTAMP DEFAULT NOW();
 
+-- ---------------------------------------------------------
+-- GEOLOCALIZACIÓN Y ASIGNACIÓN DE REPARTIDOR (MAPA DE LOGÍSTICA)
+-- ---------------------------------------------------------
+ALTER TABLE clientes ADD COLUMN IF NOT EXISTS lat DOUBLE PRECISION;
+ALTER TABLE clientes ADD COLUMN IF NOT EXISTS lng DOUBLE PRECISION;
+
+ALTER TABLE remitos ADD COLUMN IF NOT EXISTS lat DOUBLE PRECISION;
+ALTER TABLE remitos ADD COLUMN IF NOT EXISTS lng DOUBLE PRECISION;
+ALTER TABLE remitos ADD COLUMN IF NOT EXISTS repartidor_asignado_id INTEGER REFERENCES usuarios(id) ON DELETE SET NULL;
+
+CREATE INDEX IF NOT EXISTS idx_remitos_repartidor ON remitos(repartidor_asignado_id);
+CREATE INDEX IF NOT EXISTS idx_remitos_coords ON remitos(lat, lng) WHERE lat IS NOT NULL AND lng IS NOT NULL;
+
+
 

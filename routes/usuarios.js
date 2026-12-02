@@ -13,6 +13,16 @@ router.get('/', requireRole('admin'), async (req, res, next) => {
     } catch (err) { next(err); }
 });
 
+// Lista liviana de usuarios activos del equipo (para asignación de repartidores en mapa y rutas)
+router.get('/equipo', async (req, res, next) => {
+    try {
+        const usuarios = await db.all(
+            'SELECT id, nombre, email, rol FROM usuarios WHERE activo = true ORDER BY nombre ASC'
+        );
+        res.json(usuarios);
+    } catch (err) { next(err); }
+});
+
 router.post('/', requireRole('admin'), async (req, res, next) => {
     try {
         const { nombre, email, password, rol, permisos } = req.body;

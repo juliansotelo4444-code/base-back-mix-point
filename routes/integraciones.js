@@ -954,7 +954,7 @@ router.post('/crear-remito-desde-pedido', async (req, res, next) => {
         const adminUser = await db.one("SELECT id FROM usuarios WHERE rol = 'admin' LIMIT 1");
         const usuarioId = req.usuario ? req.usuario.id : (adminUser ? adminUser.id : 1);
 
-        const { remitoId, resolvedProductIds } = await db.transaction(async (tx) => {
+        const { remitoId, clienteId, resolvedProductIds } = await db.transaction(async (tx) => {
             // 1. Buscar o crear cliente evitando cruzar homónimos de distinto teléfono
             const telPedido8 = ultimos8DigitosTel(telefono);
             const nombreLimpio = nombre.trim();
@@ -1192,8 +1192,19 @@ router.post('/crear-remito-desde-pedido', async (req, res, next) => {
                 );
             }
 
-            return { remitoId: rId, resolvedProductIds: prodIdsResueltos };
+            return { remitoId: rId, clienteId: cliente.id, resolvedProductIds: prodIdsResueltos };
         });
+
+        // Geocodificación automática en segundo plano para el mapa logístico
+        if (direccion_completa || req.body.zona) {
+            const { geocodificarYGuardarEnFondo } = require('../utils/geocoding');
+            geocodificarYGuardarEnFondo(db, {
+                remitoId,
+                clienteId,
+                address: direccion_completa || '',
+                city: req.body.zona || ''
+            }).catch(() => {});
+        }
 
         try {
             const { emitirEventoDeposito } = require('../socket');
