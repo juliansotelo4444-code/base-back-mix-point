@@ -32,6 +32,13 @@ router.get('/kanban', async (req, res, next) => {
                 r.observaciones,
                 r.operario_asignado_id,
                 r.repartidor_asignado_id,
+                r.fecha_entrega_programada,
+                r.franja_horaria,
+                r.horario_entrega,
+                r.zona_entrega,
+                r.orden_entrega,
+                r.ruta_predeterminada_id,
+                rp.nombre as ruta_nombre,
                 COALESCE(r.lat, c.lat) as lat,
                 COALESCE(r.lng, c.lng) as lng,
                 r.created_at,
@@ -50,6 +57,7 @@ router.get('/kanban', async (req, res, next) => {
             JOIN clientes c ON c.id = r.cliente_id
             LEFT JOIN usuarios u ON u.id = r.operario_asignado_id
             LEFT JOIN usuarios rep ON rep.id = r.repartidor_asignado_id
+            LEFT JOIN rutas_predeterminadas rp ON rp.id = r.ruta_predeterminada_id
             WHERE r.estado NOT IN ('facturado', 'cancelado', 'anulado')
             ORDER BY r.fecha ASC, r.id ASC
         `;

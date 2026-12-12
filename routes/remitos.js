@@ -33,6 +33,9 @@ router.get('/', async (req, res, next) => {
                    r.stock_descontado, r.descuento_porcentaje, r.descuento_monto,
                    r.transportista, r.bultos, r.peso_kg, r.valor_declarado, r.observaciones,
                    r.total, r.usuario_id, r.operario_asignado_id, r.repartidor_asignado_id,
+                   r.fecha_entrega_programada, r.franja_horaria, r.horario_entrega,
+                   r.zona_entrega, r.orden_entrega, r.ruta_predeterminada_id,
+                   rp.nombre as ruta_nombre,
                    r.tracking_token, r.created_at,
                    CASE
                        WHEN r.datos_despacho ? 'entrega'
@@ -57,6 +60,7 @@ router.get('/', async (req, res, next) => {
             FROM remitos r
             JOIN clientes c ON c.id = r.cliente_id
             LEFT JOIN usuarios rep ON rep.id = r.repartidor_asignado_id
+            LEFT JOIN rutas_predeterminadas rp ON rp.id = r.ruta_predeterminada_id
             WHERE 1=1
         `;
         const params = [];
@@ -96,6 +100,7 @@ router.get('/:id', async (req, res, next) => {
                    COALESCE(r.lat, c.lat) as lat,
                    COALESCE(r.lng, c.lng) as lng,
                    rep.nombre as repartidor_nombre, rep.email as repartidor_email,
+                   rp.nombre as ruta_nombre,
                    COALESCE(r.estado_pago, 'pendiente') as estado_pago,
                    (r.estado_pago = 'pagado' OR EXISTS (
                        SELECT 1 FROM conciliaciones_bancarias cb 
@@ -104,6 +109,7 @@ router.get('/:id', async (req, res, next) => {
             FROM remitos r
             JOIN clientes c ON c.id = r.cliente_id
             LEFT JOIN usuarios rep ON rep.id = r.repartidor_asignado_id
+            LEFT JOIN rutas_predeterminadas rp ON rp.id = r.ruta_predeterminada_id
             WHERE r.id = $1
         `, [req.params.id]);
         if (!remito) return res.status(404).json({ error: 'Remito no encontrado.' });
@@ -132,7 +138,8 @@ router.post('/', async (req, res, next) => {
             cliente_id, fecha, direccion_entrega, transportista, observaciones,
             items, permitir_sin_stock, estado = 'pendiente', descuento_porcentaje = 0, descuento_monto = 0,
             bultos = 1, peso_kg, valor_declarado, datos_despacho,
-            repartidor_asignado_id, assignedDriverId, lat, lng
+            repartidor_asignado_id, assignedDriverId, lat, lng,
+            fecha_entrega_programada, franja_horaria, horario_entrega, zona_entrega, orden_entrega, ruta_predeterminada_id
         } = req.body;
 
         if (!cliente_id) return res.status(400).json({ error: 'cliente_id es requerido.' });
@@ -188,6 +195,19 @@ router.post('/', async (req, res, next) => {
         const valorFinal = (valor_declarado !== undefined && valor_declarado !== null && Number(valor_declarado) > 0) ? Number(valor_declarado) : total;
         const bultosFinal = Math.max(1, parseInt(bultos, 10) || 1);
 
+        const fechaProgFinal = (fecha_entrega_programada && String(fecha_entrega_programada).trim())
+            ? String(fecha_entrega_programada).trim().slice(0, 10)
+            : null;
+        const franjaFinal = (franja_horaria && String(franja_horaria).trim()) ? String(franja_horaria).trim() : null;
+        const horarioFinal = (horario_entrega && String(horario_entrega).trim()) ? String(horario_entrega).trim() : null;
+        const zonaFinal = (zona_entrega && String(zona_entrega).trim()) ? String(zona_entrega).trim() : null;
+        const ordenFinal = (orden_entrega !== undefined && orden_entrega !== null && orden_entrega !== '' && Number.isFinite(Number(orden_entrega)))
+            ? parseInt(orden_entrega, 10)
+            : null;
+        const rutaPredFinal = (ruta_predeterminada_id !== undefined && ruta_predeterminada_id !== null && ruta_predeterminada_id !== '' && Number.isFinite(Number(ruta_predeterminada_id)))
+            ? Number(ruta_predeterminada_id)
+            : null;
+
         const remitoId = await db.transaction(async (tx) => {
             const numero = await generarNumero('remitos', 'REM', tx);
 
@@ -199,14 +219,16 @@ router.post('/', async (req, res, next) => {
                     numero, cliente_id, fecha, direccion_entrega, transportista,
                     bultos, peso_kg, valor_declarado, datos_despacho,
                     observaciones, total, estado, stock_descontado, descuento_porcentaje, descuento_monto, usuario_id,
-                    repartidor_asignado_id, lat, lng, tracking_token
-                ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20) RETURNING id
+                    repartidor_asignado_id, lat, lng, tracking_token,
+                    fecha_entrega_programada, franja_horaria, horario_entrega, zona_entrega, orden_entrega, ruta_predeterminada_id
+                ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26) RETURNING id
             `, [
                 numero, cliente_id, fechaEmision,
                 direccion_entrega || null, transportista || null,
                 bultosFinal, pesoFinal, valorFinal, JSON.stringify(datos_despacho || {}),
                 observaciones || null, total, estadoFinal, debeDescontar, descPorc, montoDesc, req.usuario.id,
-                repartidorIdFinal, latFinal, lngFinal, trackingToken
+                repartidorIdFinal, latFinal, lngFinal, trackingToken,
+                fechaProgFinal, franjaFinal, horarioFinal, zonaFinal, ordenFinal, rutaPredFinal
             ]);
 
             const rId = row.id;
@@ -324,7 +346,13 @@ router.put('/:id', async (req, res, next) => {
             bultos,
             peso_kg,
             valor_declarado,
-            motivo_edicion
+            motivo_edicion,
+            fecha_entrega_programada,
+            franja_horaria,
+            horario_entrega,
+            zona_entrega,
+            orden_entrega,
+            ruta_predeterminada_id
         } = req.body;
 
         if (!items || !items.length) {
@@ -476,6 +504,25 @@ router.put('/:id', async (req, res, next) => {
                 nuevoEstadoPago = 'parcial';
             }
 
+            const fechaProgFinal = fecha_entrega_programada !== undefined
+                ? (String(fecha_entrega_programada || '').trim() ? String(fecha_entrega_programada).trim().slice(0, 10) : null)
+                : remitoExistente.fecha_entrega_programada;
+            const franjaEditFinal = franja_horaria !== undefined
+                ? (String(franja_horaria || '').trim() || null)
+                : remitoExistente.franja_horaria;
+            const horarioEditFinal = horario_entrega !== undefined
+                ? (String(horario_entrega || '').trim() || null)
+                : remitoExistente.horario_entrega;
+            const zonaEditFinal = zona_entrega !== undefined
+                ? (String(zona_entrega || '').trim() || null)
+                : remitoExistente.zona_entrega;
+            const ordenEditFinal = orden_entrega !== undefined
+                ? (orden_entrega === '' || orden_entrega === null || !Number.isFinite(Number(orden_entrega)) ? null : parseInt(orden_entrega, 10))
+                : remitoExistente.orden_entrega;
+            const rutaEditFinal = ruta_predeterminada_id !== undefined
+                ? (ruta_predeterminada_id === '' || ruta_predeterminada_id === null || !Number.isFinite(Number(ruta_predeterminada_id)) ? null : Number(ruta_predeterminada_id))
+                : remitoExistente.ruta_predeterminada_id;
+
             await tx.run(`
                 UPDATE remitos SET
                     cliente_id = $1,
@@ -489,15 +536,23 @@ router.put('/:id', async (req, res, next) => {
                     total = $9,
                     descuento_porcentaje = $10,
                     descuento_monto = $11,
-                    estado_pago = $12
-                WHERE id = $13
+                    estado_pago = $12,
+                    fecha_entrega_programada = $13,
+                    franja_horaria = $14,
+                    horario_entrega = $15,
+                    zona_entrega = $16,
+                    orden_entrega = $17,
+                    ruta_predeterminada_id = $18
+                WHERE id = $19
             `, [
                 clienteFinalId, fechaEmision,
                 direccion_entrega !== undefined ? direccion_entrega : remitoExistente.direccion_entrega,
                 transportista !== undefined ? transportista : remitoExistente.transportista,
                 bultosFinal, pesoFinal, valorFinal,
                 observaciones !== undefined ? observaciones : remitoExistente.observaciones,
-                nuevoTotal, descPorc, montoDesc, nuevoEstadoPago, remitoId
+                nuevoTotal, descPorc, montoDesc, nuevoEstadoPago,
+                fechaProgFinal, franjaEditFinal, horarioEditFinal, zonaEditFinal, ordenEditFinal, rutaEditFinal,
+                remitoId
             ]);
 
             // 7b. Sincronizar pedido web vinculado (si existe) para que la vista online coincida siempre con remito_items
@@ -605,6 +660,7 @@ router.put('/:id', async (req, res, next) => {
                    c.localidad as cliente_localidad, c.telefono as cliente_telefono, c.email as cliente_email,
                    COALESCE(r.lat, c.lat) as lat, COALESCE(r.lng, c.lng) as lng,
                    rep.nombre as repartidor_nombre, rep.email as repartidor_email,
+                   rp.nombre as ruta_nombre,
                    COALESCE(r.estado_pago, 'pendiente') as estado_pago,
                    (r.estado_pago = 'pagado' OR EXISTS (
                        SELECT 1 FROM conciliaciones_bancarias cb 
@@ -613,6 +669,7 @@ router.put('/:id', async (req, res, next) => {
             FROM remitos r
             JOIN clientes c ON c.id = r.cliente_id
             LEFT JOIN usuarios rep ON rep.id = r.repartidor_asignado_id
+            LEFT JOIN rutas_predeterminadas rp ON rp.id = r.ruta_predeterminada_id
             WHERE r.id = $1
         `, [remitoId]);
 
@@ -893,6 +950,319 @@ router.put('/:id/estado-pago', async (req, res, next) => {
             numero: remito.numero,
             estado_pago: estado_pago
         });
+
+        res.json(actualizado);
+    } catch (err) { next(err); }
+});
+
+/**
+ * POST /api/remitos/programar-lote
+ * Asigna fecha, franja horaria, horario exacto, zona, ruta predeterminada y/o repartidor a un lote de remitos
+ */
+router.post('/programar-lote', async (req, res, next) => {
+    try {
+        const body = req.body || {};
+        const { remito_ids } = body;
+        if (!Array.isArray(remito_ids) || remito_ids.length === 0) {
+            return res.status(400).json({ error: 'Debe proporcionar al menos un ID de remito.' });
+        }
+        const ids = remito_ids.map(Number).filter((n) => Number.isFinite(n) && n > 0);
+        if (ids.length === 0) {
+            return res.status(400).json({ error: 'IDs de remitos inválidos.' });
+        }
+
+        const sets = [];
+        const params = [];
+        const addSet = (col, val) => {
+            params.push(val);
+            sets.push(`${col} = $${params.length}`);
+        };
+
+        if (Object.prototype.hasOwnProperty.call(body, 'fecha_entrega_programada')) {
+            const v = String(body.fecha_entrega_programada || '').trim();
+            addSet('fecha_entrega_programada', v ? v.slice(0, 10) : null);
+        }
+        if (Object.prototype.hasOwnProperty.call(body, 'franja_horaria')) {
+            const v = String(body.franja_horaria || '').trim();
+            addSet('franja_horaria', v || null);
+        }
+        if (Object.prototype.hasOwnProperty.call(body, 'horario_entrega')) {
+            const v = String(body.horario_entrega || '').trim();
+            addSet('horario_entrega', v || null);
+        }
+        if (Object.prototype.hasOwnProperty.call(body, 'zona_entrega')) {
+            const v = String(body.zona_entrega || '').trim();
+            addSet('zona_entrega', v || null);
+        }
+        if (Object.prototype.hasOwnProperty.call(body, 'orden_entrega')) {
+            const raw = body.orden_entrega;
+            addSet('orden_entrega', raw === null || raw === '' || !Number.isFinite(Number(raw)) ? null : parseInt(raw, 10));
+        }
+        if (Object.prototype.hasOwnProperty.call(body, 'ruta_predeterminada_id')) {
+            const raw = body.ruta_predeterminada_id;
+            addSet('ruta_predeterminada_id', raw === null || raw === '' || !Number.isFinite(Number(raw)) ? null : Number(raw));
+        }
+
+        let driverAssign = undefined;
+        if (Object.prototype.hasOwnProperty.call(body, 'repartidor_asignado_id')) {
+            const raw = body.repartidor_asignado_id;
+            if (raw === null || raw === '') {
+                driverAssign = null;
+            } else {
+                const n = Number(raw);
+                if (!Number.isFinite(n) || n <= 0) return res.status(400).json({ error: 'ID de repartidor inválido.' });
+                driverAssign = n;
+            }
+            addSet('repartidor_asignado_id', driverAssign);
+        }
+
+        if (sets.length === 0) {
+            return res.status(400).json({ error: 'Debe indicar al menos un campo de programación.' });
+        }
+
+        params.push(ids);
+        const { rowCount } = await db.run(
+            `UPDATE remitos SET ${sets.join(', ')} WHERE id = ANY($${params.length}::int[])`,
+            params
+        );
+
+        AuditService.registrar({
+            usuario_id: req.usuario.id,
+            accion: 'PROGRAMO_REMITOS_LOTE',
+            entidad: 'remitos',
+            detalles: { remito_ids: ids, actualizados: rowCount, campos: body },
+            ip_origen: AuditService.extraerIp(req)
+        }).catch(() => {});
+
+        emitirEventoDeposito('remito:programacion_actualizada', {
+            batch: true,
+            remito_ids: ids
+        });
+
+        if (driverAssign && rowCount > 0) {
+            PushService.enviarAUsuario(driverAssign, {
+                titulo: '🚚 Pedidos programados en tu ruta',
+                mensaje: `Se programaron ${rowCount} pedido(s) para entregar.`,
+                url: '/mi-ruta',
+                tag: 'programacion-lote'
+            }).catch(() => {});
+        }
+
+        res.json({ ok: true, actualizados: rowCount });
+    } catch (err) { next(err); }
+});
+
+/**
+ * POST /api/remitos/salida-materiales
+ * Consolida la salida de materiales (productos, kilos, pendientes vs en camino, alertas de stock y detalle por pedido)
+ */
+router.post('/salida-materiales', async (req, res, next) => {
+    try {
+        const { remito_ids } = req.body || {};
+        const tieneFiltro = Array.isArray(remito_ids) && remito_ids.length > 0;
+        const ids = tieneFiltro
+            ? remito_ids.map(Number).filter((n) => Number.isFinite(n) && n > 0)
+            : [];
+
+        if (tieneFiltro && ids.length === 0) {
+            return res.status(400).json({ error: 'IDs de remitos inválidos.' });
+        }
+
+        const whereClause = tieneFiltro
+            ? "r.id = ANY($1::int[]) AND r.estado NOT IN ('cancelado', 'anulado')"
+            : "r.estado IN ('pendiente', 'en_preparacion', 'esperando_pago', 'en_camino')";
+        const queryParams = tieneFiltro ? [ids] : [];
+
+        const remitosResumen = await db.all(`
+            SELECT r.id, r.estado, r.bultos, r.peso_kg, r.total, r.observaciones, r.datos_despacho
+            FROM remitos r
+            WHERE ${whereClause}
+        `, queryParams);
+
+        const filasItems = await db.all(`
+            SELECT ri.remito_id, ri.producto_id, ri.cantidad,
+                   p.codigo, p.nombre AS producto_nombre, p.unidad_medida, p.stock_actual,
+                   cat.nombre AS categoria_nombre,
+                   r.numero, r.estado, r.zona_entrega, r.franja_horaria, r.horario_entrega, r.fecha_entrega_programada,
+                   c.razon_social AS cliente_nombre, c.localidad AS cliente_localidad
+            FROM remito_items ri
+            JOIN remitos r ON r.id = ri.remito_id
+            JOIN productos p ON p.id = ri.producto_id
+            LEFT JOIN categorias_producto cat ON cat.id = p.categoria_id
+            JOIN clientes c ON c.id = r.cliente_id
+            WHERE ${whereClause}
+            ORDER BY p.nombre ASC, r.fecha_entrega_programada ASC NULLS LAST, r.id ASC
+        `, queryParams);
+
+        const mapaMateriales = new Map();
+        const pedidosPorProducto = new Map();
+
+        for (const row of filasItems) {
+            const prodId = Number(row.producto_id);
+            const cant = Number(row.cantidad) || 0;
+            const enCamino = row.estado === 'en_camino';
+
+            if (!mapaMateriales.has(prodId)) {
+                mapaMateriales.set(prodId, {
+                    producto_id: prodId,
+                    codigo: row.codigo || '',
+                    producto_nombre: row.producto_nombre,
+                    unidad_medida: row.unidad_medida || 'kg',
+                    categoria_nombre: row.categoria_nombre || 'Sin categoría',
+                    stock_actual: Number(row.stock_actual) || 0,
+                    total_cantidad: 0,
+                    cantidad_pendiente: 0,
+                    cantidad_en_camino: 0,
+                    cantidad_pedidos: 0,
+                    alerta_stock: false,
+                    remitos_detalle: []
+                });
+                pedidosPorProducto.set(prodId, new Set());
+            }
+
+            const item = mapaMateriales.get(prodId);
+            item.total_cantidad += cant;
+            if (enCamino) item.cantidad_en_camino += cant;
+            else item.cantidad_pendiente += cant;
+
+            pedidosPorProducto.get(prodId).add(row.remito_id);
+            item.remitos_detalle.push({
+                id: row.remito_id,
+                numero: row.numero,
+                cliente_nombre: row.cliente_nombre,
+                cliente_localidad: row.cliente_localidad,
+                cantidad: Math.round(cant * 1000) / 1000,
+                estado: row.estado,
+                zona_entrega: row.zona_entrega || null,
+                franja_horaria: row.franja_horaria || null,
+                horario_entrega: row.horario_entrega || null,
+                fecha_entrega_programada: row.fecha_entrega_programada || null
+            });
+        }
+
+        const materiales = Array.from(mapaMateriales.values())
+            .map((m) => {
+                const totalCant = Math.round(m.total_cantidad * 1000) / 1000;
+                const pendCant = Math.round(m.cantidad_pendiente * 1000) / 1000;
+                const camCant = Math.round(m.cantidad_en_camino * 1000) / 1000;
+                return {
+                    ...m,
+                    total_cantidad: totalCant,
+                    cantidad_pendiente: pendCant,
+                    cantidad_en_camino: camCant,
+                    cantidad_pedidos: pedidosPorProducto.get(m.producto_id)?.size || 0,
+                    alerta_stock: m.stock_actual < totalCant
+                };
+            })
+            .sort((a, b) => b.total_cantidad - a.total_cantidad || a.producto_nombre.localeCompare(b.producto_nombre));
+
+        const totalKilosItems = materiales.reduce((acc, m) => acc + (m.unidad_medida === 'kg' ? m.total_cantidad : 0), 0);
+        const totalBultos = remitosResumen.reduce((acc, r) => acc + Math.max(1, Number(r.bultos) || 1), 0);
+        const totalImporte = remitosResumen.reduce((acc, r) => acc + (Number(r.total) || 0), 0);
+        const fragiles = remitosResumen.filter((r) => {
+            if (r.datos_despacho?.fragil === true) return true;
+            const txt = [r.observaciones, r.datos_despacho?.notas, r.datos_despacho?.tipo_carga].filter(Boolean).join(' ').toLowerCase();
+            return /fr[aá]gil|vidrio|delicado|frasco/.test(txt);
+        }).length;
+        const pendientesArmar = remitosResumen.filter((r) => ['pendiente', 'en_preparacion', 'esperando_pago'].includes(r.estado)).length;
+        const listosOCamino = remitosResumen.filter((r) => r.estado === 'en_camino').length;
+
+        res.json({
+            materiales,
+            totales: {
+                total_pedidos: remitosResumen.length,
+                total_bultos: totalBultos,
+                total_kilos: Math.round(totalKilosItems * 100) / 100,
+                total_productos: materiales.length,
+                fragiles,
+                pendientes_armar: pendientesArmar,
+                listos_o_camino: listosOCamino,
+                total_importe: Math.round(totalImporte * 100) / 100
+            }
+        });
+    } catch (err) { next(err); }
+});
+
+/**
+ * PUT /api/remitos/:id/programacion
+ * Actualiza zona, día programado, franja horaria, horario exacto, orden y/o ruta predeterminada de un remito
+ */
+router.put('/:id/programacion', async (req, res, next) => {
+    try {
+        const remitoId = Number(req.params.id);
+        if (!remitoId) return res.status(400).json({ error: 'ID de remito inválido.' });
+
+        const remito = await db.one('SELECT id, numero FROM remitos WHERE id = $1', [remitoId]);
+        if (!remito) return res.status(404).json({ error: 'Remito no encontrado.' });
+
+        const body = req.body || {};
+        const sets = [];
+        const params = [];
+        const addSet = (col, val) => {
+            params.push(val);
+            sets.push(`${col} = $${params.length}`);
+        };
+
+        if (Object.prototype.hasOwnProperty.call(body, 'fecha_entrega_programada')) {
+            const v = String(body.fecha_entrega_programada || '').trim();
+            addSet('fecha_entrega_programada', v ? v.slice(0, 10) : null);
+        }
+        if (Object.prototype.hasOwnProperty.call(body, 'franja_horaria')) {
+            const v = String(body.franja_horaria || '').trim();
+            addSet('franja_horaria', v || null);
+        }
+        if (Object.prototype.hasOwnProperty.call(body, 'horario_entrega')) {
+            const v = String(body.horario_entrega || '').trim();
+            addSet('horario_entrega', v || null);
+        }
+        if (Object.prototype.hasOwnProperty.call(body, 'zona_entrega')) {
+            const v = String(body.zona_entrega || '').trim();
+            addSet('zona_entrega', v || null);
+        }
+        if (Object.prototype.hasOwnProperty.call(body, 'orden_entrega')) {
+            const raw = body.orden_entrega;
+            addSet('orden_entrega', raw === null || raw === '' || !Number.isFinite(Number(raw)) ? null : parseInt(raw, 10));
+        }
+        if (Object.prototype.hasOwnProperty.call(body, 'ruta_predeterminada_id')) {
+            const raw = body.ruta_predeterminada_id;
+            addSet('ruta_predeterminada_id', raw === null || raw === '' || !Number.isFinite(Number(raw)) ? null : Number(raw));
+        }
+        if (Object.prototype.hasOwnProperty.call(body, 'repartidor_asignado_id')) {
+            const raw = body.repartidor_asignado_id;
+            if (raw === null || raw === '') {
+                addSet('repartidor_asignado_id', null);
+            } else {
+                const n = Number(raw);
+                if (!Number.isFinite(n) || n <= 0) return res.status(400).json({ error: 'ID de repartidor inválido.' });
+                addSet('repartidor_asignado_id', n);
+            }
+        }
+
+        if (sets.length === 0) {
+            return res.status(400).json({ error: 'Debe enviar al menos un campo de programación.' });
+        }
+
+        params.push(remitoId);
+        await db.run(`UPDATE remitos SET ${sets.join(', ')} WHERE id = $${params.length}`, params);
+
+        const actualizado = await db.one(`
+            SELECT r.*, rep.nombre as repartidor_nombre, rp.nombre as ruta_nombre
+            FROM remitos r
+            LEFT JOIN usuarios rep ON rep.id = r.repartidor_asignado_id
+            LEFT JOIN rutas_predeterminadas rp ON rp.id = r.ruta_predeterminada_id
+            WHERE r.id = $1
+        `, [remitoId]);
+
+        AuditService.registrar({
+            usuario_id: req.usuario.id,
+            accion: 'PROGRAMO_REMITO',
+            entidad: 'remitos',
+            entidad_id: remitoId,
+            detalles: { numero: remito.numero, programacion: body },
+            ip_origen: AuditService.extraerIp(req)
+        }).catch(() => {});
+
+        emitirEventoDeposito('remito:programacion_actualizada', actualizado);
 
         res.json(actualizado);
     } catch (err) { next(err); }

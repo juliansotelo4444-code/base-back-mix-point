@@ -63,6 +63,7 @@ app.use('/api/jarvis', require('./routes/jarvis'));
 app.use('/api/audit-logs', require('./routes/auditLogs'));
 app.use('/api/deposito', require('./routes/deposito'));
 app.use('/api/retencion', require('./routes/retencion'));
+app.use('/api/rutas-predeterminadas', require('./routes/rutasPredeterminadas'));
 app.use('/api/public/tracking', require('./routes/tracking'));
 
 // Servir frontend compilado y resolver 404 en recargas de rutas SPA

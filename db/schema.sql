@@ -635,6 +635,41 @@ CREATE TABLE IF NOT EXISTS push_subscriptions (
 CREATE INDEX IF NOT EXISTS idx_push_subs_usuario
     ON push_subscriptions(usuario_id) WHERE activa = TRUE;
 
+-- ---------------------------------------------------------
+-- ORGANIZACIÓN LOGÍSTICA (ZONAS / DÍAS / HORARIOS) Y RUTAS PREDETERMINADAS
+-- ---------------------------------------------------------
+CREATE TABLE IF NOT EXISTS rutas_predeterminadas (
+    id                    SERIAL PRIMARY KEY,
+    nombre                TEXT NOT NULL,
+    zona                  TEXT,
+    localidades           JSONB NOT NULL DEFAULT '[]'::jsonb,
+    dia_semana            TEXT NOT NULL DEFAULT 'todos',
+    franja_horaria        TEXT NOT NULL DEFAULT 'todo_el_dia',
+    repartidor_default_id INTEGER REFERENCES usuarios(id) ON DELETE SET NULL,
+    origen_direccion      TEXT DEFAULT 'Ituzaingó, Buenos Aires, Argentina',
+    origen_lat            DOUBLE PRECISION DEFAULT -34.6584,
+    origen_lng            DOUBLE PRECISION DEFAULT -58.6672,
+    paradas_fijas         JSONB NOT NULL DEFAULT '[]'::jsonb,
+    link_google_maps      TEXT,
+    notas                 TEXT,
+    activa                BOOLEAN NOT NULL DEFAULT TRUE,
+    created_at            TIMESTAMP NOT NULL DEFAULT NOW(),
+    updated_at            TIMESTAMP NOT NULL DEFAULT NOW()
+);
+
+ALTER TABLE remitos ADD COLUMN IF NOT EXISTS fecha_entrega_programada DATE;
+ALTER TABLE remitos ADD COLUMN IF NOT EXISTS franja_horaria TEXT;
+ALTER TABLE remitos ADD COLUMN IF NOT EXISTS horario_entrega TEXT;
+ALTER TABLE remitos ADD COLUMN IF NOT EXISTS zona_entrega TEXT;
+ALTER TABLE remitos ADD COLUMN IF NOT EXISTS orden_entrega INTEGER;
+ALTER TABLE remitos ADD COLUMN IF NOT EXISTS ruta_predeterminada_id INTEGER REFERENCES rutas_predeterminadas(id) ON DELETE SET NULL;
+
+CREATE INDEX IF NOT EXISTS idx_remitos_fecha_entrega ON remitos(fecha_entrega_programada);
+CREATE INDEX IF NOT EXISTS idx_remitos_zona_entrega ON remitos(zona_entrega);
+CREATE INDEX IF NOT EXISTS idx_remitos_franja_horaria ON remitos(franja_horaria);
+CREATE INDEX IF NOT EXISTS idx_remitos_ruta_predeterminada ON remitos(ruta_predeterminada_id);
+
+
 
 
 
