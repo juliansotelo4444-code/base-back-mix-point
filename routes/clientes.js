@@ -9,18 +9,26 @@ router.use(requireAuth);
 router.get('/', async (req, res, next) => {
     try {
         const { q, activo } = req.query;
-        let sql = 'SELECT * FROM clientes WHERE 1=1';
+        let sql = `
+            SELECT c.*,
+                   COALESCE(
+                       (SELECT MAX(mc.fecha) FROM movimientos_cuenta mc WHERE mc.entidad_tipo = 'cliente' AND mc.entidad_id = c.id AND mc.tipo = 'cargo'),
+                       (SELECT MAX(r.fecha::timestamp) FROM remitos r WHERE r.cliente_id = c.id AND r.estado NOT IN ('anulado', 'cancelado'))
+                   ) as ultima_actividad_deuda
+            FROM clientes c
+            WHERE 1=1
+        `;
         const params = [];
 
         if (q) {
             params.push(`%${q}%`, `%${q}%`, `%${q}%`);
-            sql += ` AND (razon_social ILIKE $${params.length - 2} OR cuit ILIKE $${params.length - 1} OR email ILIKE $${params.length})`;
+            sql += ` AND (c.razon_social ILIKE $${params.length - 2} OR c.cuit ILIKE $${params.length - 1} OR c.email ILIKE $${params.length})`;
         }
         if (activo !== undefined) {
             params.push(activo === '1');
-            sql += ` AND activo = $${params.length}`;
+            sql += ` AND c.activo = $${params.length}`;
         }
-        sql += ' ORDER BY razon_social ASC';
+        sql += ' ORDER BY c.razon_social ASC';
 
         res.json(await db.all(sql, params));
     } catch (err) { next(err); }

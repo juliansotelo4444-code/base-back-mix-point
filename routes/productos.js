@@ -78,6 +78,105 @@ router.get('/buscar-imagenes', async (req, res, next) => {
     }
 });
 
+/**
+ * GET /api/productos/sugerencias-compra
+ * Sugeridor inteligente de reposición según consumo de últimos 30 días, stock mínimo y último proveedor/costo.
+ */
+router.get('/sugerencias-compra', async (req, res, next) => {
+    try {
+        const diasObjetivo = Math.min(90, Math.max(7, Number(req.query.dias_cobertura) || 21));
+
+        const rows = await db.all(`
+            WITH ventas_30d AS (
+                SELECT ri.producto_id, COALESCE(SUM(ri.cantidad), 0)::float AS vendido_30d
+                FROM remito_items ri
+                JOIN remitos r ON r.id = ri.remito_id
+                WHERE r.estado NOT IN ('anulado', 'cancelado')
+                  AND r.fecha >= CURRENT_DATE - INTERVAL '30 days'
+                GROUP BY ri.producto_id
+            ),
+            ultimo_lote AS (
+                SELECT DISTINCT ON (l.producto_id)
+                       l.producto_id,
+                       l.proveedor_id,
+                       pr.razon_social AS proveedor_nombre,
+                       pr.telefono AS proveedor_telefono,
+                       l.costo_unitario AS ultimo_costo
+                FROM lotes l
+                LEFT JOIN proveedores pr ON pr.id = l.proveedor_id
+                ORDER BY l.producto_id, l.fecha_ingreso DESC, l.id DESC
+            )
+            SELECT p.id, p.codigo, p.nombre, p.unidad_medida,
+                   COALESCE(c.nombre, 'Sin categoría') AS categoria_nombre,
+                   p.stock_actual::float AS stock_actual,
+                   p.stock_minimo::float AS stock_minimo,
+                   p.precio_compra::float AS precio_compra,
+                   COALESCE(v.vendido_30d, 0)::float AS vendido_30d,
+                   ul.proveedor_id,
+                   COALESCE(ul.proveedor_nombre, 'Sin proveedor habitual') AS proveedor_nombre,
+                   ul.proveedor_telefono,
+                   COALESCE(NULLIF(ul.ultimo_costo, 0), p.precio_compra, 0)::float AS costo_estimado
+            FROM productos p
+            LEFT JOIN categorias_producto c ON c.id = p.categoria_id
+            LEFT JOIN ventas_30d v ON v.producto_id = p.id
+            LEFT JOIN ultimo_lote ul ON ul.producto_id = p.id
+            WHERE p.activo = true
+            ORDER BY p.nombre ASC
+        `);
+
+        const sugerencias = [];
+        for (const r of rows) {
+            const stock = Number(r.stock_actual) || 0;
+            const minimo = Number(r.stock_minimo) || 0;
+            const vendido30 = Number(r.vendido_30d) || 0;
+            const consumoDiario = vendido30 / 30;
+            const diasCobertura = consumoDiario > 0 ? Math.round((stock / consumoDiario) * 10) / 10 : (stock <= 0 ? 0 : 999);
+
+            const stockDeseadoPorVenta = consumoDiario * diasObjetivo;
+            const objetivo = Math.max(minimo, stockDeseadoPorVenta);
+            const necesitaPorStockMinimo = stock <= minimo;
+            const necesitaPorCobertura = consumoDiario > 0 && stock < stockDeseadoPorVenta;
+
+            if (!necesitaPorStockMinimo && !necesitaPorCobertura) continue;
+
+            const cantidadSugerida = Math.max(1, Math.ceil(objetivo - stock));
+            const costoUnit = Number(r.costo_estimado) || 0;
+            const inversionEstimada = Math.round(cantidadSugerida * costoUnit * 100) / 100;
+
+            let urgencia = 'media';
+            if (stock <= 0 || diasCobertura <= 3) urgencia = 'critica';
+            else if (stock <= minimo || diasCobertura <= 7) urgencia = 'alta';
+
+            sugerencias.push({
+                ...r,
+                consumo_diario: Math.round(consumoDiario * 100) / 100,
+                dias_cobertura: diasCobertura,
+                cantidad_sugerida: cantidadSugerida,
+                inversion_estimada: inversionEstimada,
+                urgencia
+            });
+        }
+
+        const pesoUrgencia = { critica: 0, alta: 1, media: 2 };
+        sugerencias.sort((a, b) => {
+            const u = pesoUrgencia[a.urgencia] - pesoUrgencia[b.urgencia];
+            if (u !== 0) return u;
+            return a.dias_cobertura - b.dias_cobertura;
+        });
+
+        const inversionTotal = Math.round(sugerencias.reduce((acc, s) => acc + s.inversion_estimada, 0) * 100) / 100;
+
+        res.json({
+            dias_objetivo: diasObjetivo,
+            total_productos: sugerencias.length,
+            inversion_total: inversionTotal,
+            sugerencias
+        });
+    } catch (err) {
+        next(err);
+    }
+});
+
 router.get('/categorias', async (req, res, next) => {
     try {
         res.json(await db.all('SELECT * FROM categorias_producto ORDER BY nombre'));

@@ -1,5 +1,6 @@
 const db = require('../db/pool');
 const ConciliacionService = require('./conciliacionService');
+const PushService = require('./pushService');
 const { emitirEventoDeposito } = require('../socket');
 
 const MP_API_BASE = 'https://api.mercadopago.com';
@@ -61,9 +62,42 @@ function formatearFechaHoraArgentina(isoDate) {
     return { fecha_movimiento, hora_ar };
 }
 
-function mapearPagoMP(p) {
+function determinarTipoMovimientoMP(p, userId = null) {
+    const collectorId = p?.collector_id ?? p?.collector?.id ?? null;
+
+    // 1. Fuente autoritativa: en la API de Mercado Pago el receptor (collector) siempre coincide con userId en entradas.
+    // Nota: en P2P internos (money_transfer), MP envía business_info.sub_unit = 'money_outflows' incluso para el cobrador,
+    // por lo que la comparación de collectorId debe evaluarse ANTES que sub_unit.
+    if (userId) {
+        if (collectorId && Number(collectorId) === Number(userId)) {
+            return 'entrada';
+        }
+        return 'salida';
+    }
+
+    // 2. Fallback sin userId: MP incluye top-level collector_id al cobrar, y nested collector.id al pagar
+    if (p?.collector_id && !p?.collector?.id) {
+        return 'entrada';
+    }
+    if (!p?.collector_id && p?.collector?.id) {
+        return 'salida';
+    }
+
+    const subUnit = String(p?.point_of_interaction?.business_info?.sub_unit || '').toLowerCase();
+    if (subUnit.includes('inflow') || p?.operation_type === 'account_fund') {
+        return 'entrada';
+    }
+    if (subUnit.includes('payout')) {
+        return 'salida';
+    }
+
+    return Number(p?.transaction_amount) < 0 ? 'salida' : 'entrada';
+}
+
+function mapearPagoMP(p, { userId = null, cuentaEmail = '' } = {}) {
     const fechaBase = p.date_approved || p.date_created;
     const { fecha_movimiento, hora_ar } = formatearFechaHoraArgentina(fechaBase);
+    const tipo_movimiento = determinarTipoMovimientoMP(p, userId);
 
     const nombrePayer = [p.payer?.first_name, p.payer?.last_name]
         .filter(Boolean)
@@ -73,7 +107,31 @@ function mapearPagoMP(p) {
         .filter(Boolean)
         .join(' ')
         .trim();
-    const titular = nombrePayer || nombreAlt || p.payer?.email || 'Cliente Mercado Pago';
+    const nombreCollector = [p.collector?.first_name, p.collector?.last_name]
+        .filter(Boolean)
+        .join(' ')
+        .trim();
+    const bankInfoCollector = p.point_of_interaction?.transaction_data?.bank_info?.collector?.account_holder_name
+        || p.point_of_interaction?.transaction_data?.bank_info?.collector?.long_name
+        || '';
+    const bankInfoPayer = p.point_of_interaction?.transaction_data?.bank_info?.payer?.long_name || '';
+
+    let titular;
+    if (tipo_movimiento === 'salida') {
+        titular = nombreCollector
+            || bankInfoCollector
+            || p.collector?.email
+            || p.description
+            || 'Transferencia / Pago enviado';
+    } else {
+        const emailPayer = String(p.payer?.email || '').trim();
+        const esEmailPropio = cuentaEmail && emailPayer && emailPayer.toLowerCase() === String(cuentaEmail).toLowerCase();
+        if (p.operation_type === 'account_fund' && !nombrePayer && !nombreAlt && (esEmailPropio || !emailPayer)) {
+            titular = bankInfoPayer || 'Transferencia bancaria entrante (CVU/CBU)';
+        } else {
+            titular = nombrePayer || nombreAlt || bankInfoPayer || emailPayer || 'Cliente Mercado Pago';
+        }
+    }
 
     const medioPago = MEDIOS_PAGO_LABELS[p.payment_type_id]
         || p.payment_method_id
@@ -85,14 +143,16 @@ function mapearPagoMP(p) {
         fecha_aprobacion: fechaBase,
         fecha_movimiento,
         hora_ar,
-        monto: Number(p.transaction_amount) || 0,
-        monto_neto: Number(p.transaction_details?.net_received_amount ?? p.transaction_amount) || 0,
+        monto: Math.abs(Number(p.transaction_amount) || 0),
+        monto_neto: Math.abs(Number(p.transaction_details?.net_received_amount ?? p.transaction_amount) || 0),
+        tipo_movimiento,
+        operation_type: p.operation_type || '',
         medio_pago: medioPago,
         payment_type_id: p.payment_type_id || '',
         payment_method_id: p.payment_method_id || '',
         titular,
         cuit: p.payer?.identification?.number ? String(p.payer.identification.number) : '',
-        descripcion: p.description || p.external_reference || `Cobro ${medioPago}`,
+        descripcion: p.description || p.external_reference || (tipo_movimiento === 'salida' ? `Pago saliente (${medioPago})` : `Cobro ${medioPago}`),
         external_reference: p.external_reference || '',
         estado: p.status || 'approved'
     };
@@ -207,12 +267,19 @@ class MercadoPagoService {
         }
     }
 
-    static async obtenerPagosRecientes({ horas = 24, limite = 30 } = {}) {
+    static async obtenerPagosRecientes({ horas = 24, limite = 50, tipo = 'todos' } = {}) {
         const cfg = await this.obtenerConfig({ incluirToken: true });
         if (!cfg.access_token) {
             return {
                 configurado: false,
                 pagos: [],
+                resumen: {
+                    cantidad_entradas: 0,
+                    total_entradas: 0,
+                    cantidad_salidas: 0,
+                    total_salidas: 0,
+                    balance_neto: 0
+                },
                 ultimo_sync: cfg.ultimo_sync,
                 cuenta_info: cfg.cuenta_info
             };
@@ -230,7 +297,7 @@ class MercadoPagoService {
         const desde = new Date(ahora.getTime() - (Number(horas) || 24) * 60 * 60 * 1000);
         const beginStr = desde.toISOString();
         const endStr = ahora.toISOString();
-        const maxLim = Math.min(Math.max(Number(limite) || 30, 1), 100);
+        const maxLim = Math.min(Math.max(Number(limite) || 50, 1), 100);
 
         const params = new URLSearchParams({
             sort: 'date_created',
@@ -256,20 +323,33 @@ class MercadoPagoService {
 
         const data = await res.json();
         const rawResults = Array.isArray(data.results) ? data.results : [];
+        const cuentaEmail = cfg.cuenta_info?.email || '';
 
-        // Filtrar únicamente cobros entrantes positivos hacia la cuenta de Mix Point
-        const entrantes = rawResults.filter(p => {
-            if (Number(p.transaction_amount) <= 0) return false;
-            if (userId && p.collector_id && Number(p.collector_id) !== Number(userId)) return false;
-            return true;
-        });
+        const movimientos = rawResults
+            .filter(p => Number(p.transaction_amount) > 0)
+            .map(p => mapearPagoMP(p, { userId, cuentaEmail }))
+            .sort((a, b) => new Date(b.fecha_aprobacion || 0).getTime() - new Date(a.fecha_aprobacion || 0).getTime());
 
-        const pagos = entrantes.map(mapearPagoMP).sort((a, b) => {
-            return new Date(b.fecha_aprobacion || 0).getTime() - new Date(a.fecha_aprobacion || 0).getTime();
-        });
+        let cantidadEntradas = 0;
+        let totalEntradas = 0;
+        let cantidadSalidas = 0;
+        let totalSalidas = 0;
+        for (const m of movimientos) {
+            if (m.tipo_movimiento === 'salida') {
+                cantidadSalidas += 1;
+                totalSalidas += m.monto;
+            } else {
+                cantidadEntradas += 1;
+                totalEntradas += m.monto;
+            }
+        }
+
+        const pagosFiltradosTipo = (tipo === 'entrada' || tipo === 'salida')
+            ? movimientos.filter(m => m.tipo_movimiento === tipo)
+            : movimientos;
 
         // Cruzar estado contra conciliaciones_bancarias
-        const idsStr = pagos.map(p => p.id);
+        const idsStr = pagosFiltradosTipo.map(p => p.id);
         const conciliadosMap = {};
         if (idsStr.length > 0) {
             const rows = await db.all(`
@@ -281,7 +361,7 @@ class MercadoPagoService {
             rows.forEach(r => { conciliadosMap[String(r.comprobante_nro)] = r; });
         }
 
-        const pagosConEstado = pagos.map(p => {
+        const pagosConEstado = pagosFiltradosTipo.map(p => {
             const c = conciliadosMap[p.id];
             return {
                 ...p,
@@ -296,13 +376,20 @@ class MercadoPagoService {
         return {
             configurado: true,
             pagos: pagosConEstado,
+            resumen: {
+                cantidad_entradas: cantidadEntradas,
+                total_entradas: totalEntradas,
+                cantidad_salidas: cantidadSalidas,
+                total_salidas: totalSalidas,
+                balance_neto: totalEntradas - totalSalidas
+            },
             ultimo_sync: cfg.ultimo_sync,
             cuenta_info: cfg.cuenta_info
         };
     }
 
     static async sincronizarMovimientos({ dias = 7, silencioso = false } = {}) {
-        const resp = await this.obtenerPagosRecientes({ horas: (Number(dias) || 7) * 24, limite: 60 });
+        const resp = await this.obtenerPagosRecientes({ horas: (Number(dias) || 7) * 24, limite: 100 });
         if (!resp.configurado) {
             if (silencioso) return { ok: false, configurado: false, importados: 0, total_procesados: 0 };
             throw new Error('Mercado Pago no está configurado. Cargá tu Access Token primero.');
@@ -311,6 +398,7 @@ class MercadoPagoService {
         const movimientos = resp.pagos.map(p => ({
             fecha_movimiento: p.fecha_movimiento,
             monto: p.monto,
+            tipo_movimiento: p.tipo_movimiento,
             descripcion: `${p.descripcion} (${p.medio_pago})${p.external_reference ? ` · Ref: ${p.external_reference}` : ''}`,
             comprobante_nro: p.id,
             titular: p.titular,
@@ -319,7 +407,7 @@ class MercadoPagoService {
 
         const resultado = movimientos.length > 0
             ? await ConciliacionService.importarYCruzar(movimientos, 'mercadopago')
-            : { total_procesados: 0, importados: 0, items: [] };
+            : { total_procesados: 0, importados: 0, actualizados: 0, items: [] };
 
         const ahoraIso = new Date().toISOString();
         await setConfigValue('mercadopago_ultimo_sync', ahoraIso);
@@ -329,6 +417,21 @@ class MercadoPagoService {
                 importados: resultado.importados,
                 items: resultado.items
             });
+
+            const entradasNuevas = (resultado.items || []).filter(it => it.tipo_movimiento !== 'salida');
+            if (entradasNuevas.length > 0) {
+                const totalNuevas = entradasNuevas.reduce((acc, it) => acc + Number(it.monto || 0), 0);
+                const msgPush = entradasNuevas.length === 1
+                    ? `${entradasNuevas[0].titular || 'Transferencia'} · $ ${Math.round(totalNuevas).toLocaleString('es-AR')}`
+                    : `${entradasNuevas.length} transferencias entrantes por $ ${Math.round(totalNuevas).toLocaleString('es-AR')}`;
+
+                PushService.enviarARoles(['admin', 'administracion', 'ventas'], {
+                    titulo: '💳 Transferencia recibida en MP',
+                    mensaje: msgPush,
+                    url: '/pagos-mp',
+                    tag: 'mp-entrada'
+                }).catch(() => {});
+            }
         }
 
         return {
@@ -336,6 +439,8 @@ class MercadoPagoService {
             total_api: resp.pagos.length,
             total_procesados: resultado.total_procesados,
             importados: resultado.importados,
+            actualizados: resultado.actualizados || 0,
+            resumen: resp.resumen,
             items: resultado.items,
             ultimo_sync: ahoraIso
         };
@@ -369,14 +474,15 @@ class MercadoPagoService {
         if (p.status !== 'approved' || Number(p.transaction_amount) <= 0) {
             return { ok: true, ignorado: true, estado: p.status };
         }
-        if (cfg.user_id && p.collector_id && Number(p.collector_id) !== Number(cfg.user_id)) {
-            return { ok: true, ignorado: true, motivo: 'Pago saliente' };
-        }
 
-        const mapped = mapearPagoMP(p);
+        const mapped = mapearPagoMP(p, {
+            userId: cfg.user_id || null,
+            cuentaEmail: cfg.cuenta_info?.email || ''
+        });
         const resultado = await ConciliacionService.importarYCruzar([{
             fecha_movimiento: mapped.fecha_movimiento,
             monto: mapped.monto,
+            tipo_movimiento: mapped.tipo_movimiento,
             descripcion: `${mapped.descripcion} (${mapped.medio_pago})`,
             comprobante_nro: mapped.id,
             titular: mapped.titular,
@@ -386,11 +492,14 @@ class MercadoPagoService {
         const ahoraIso = new Date().toISOString();
         await setConfigValue('mercadopago_ultimo_sync', ahoraIso);
 
-        // Si el cobro proviene de un Link de Pago / QR generado para un remito específico, auto-conciliar al instante
-        let remitoIdMatch = p.metadata?.remito_id ? Number(p.metadata.remito_id) : null;
-        if (!remitoIdMatch && mapped.external_reference) {
-            const matchRef = String(mapped.external_reference).match(/^REMITO-(\d+)\|/i);
-            if (matchRef) remitoIdMatch = Number(matchRef[1]);
+        // Solo auto-conciliar cobros entrantes vinculados a un remito
+        let remitoIdMatch = null;
+        if (mapped.tipo_movimiento === 'entrada') {
+            remitoIdMatch = p.metadata?.remito_id ? Number(p.metadata.remito_id) : null;
+            if (!remitoIdMatch && mapped.external_reference) {
+                const matchRef = String(mapped.external_reference).match(/^REMITO-(\d+)\|/i);
+                if (matchRef) remitoIdMatch = Number(matchRef[1]);
+            }
         }
 
         let autoConciliado = false;
@@ -413,6 +522,15 @@ class MercadoPagoService {
             remito_id: remitoIdMatch,
             payment: mapped
         });
+
+        if (resultado.importados > 0 && mapped.tipo_movimiento === 'entrada') {
+            PushService.enviarARoles(['admin', 'administracion', 'ventas'], {
+                titulo: '💳 Transferencia recibida en MP',
+                mensaje: `${mapped.titular || 'Cobro MP'} · $ ${Math.round(mapped.monto || 0).toLocaleString('es-AR')}`,
+                url: '/pagos-mp',
+                tag: `mp-entrada-${mapped.id}`
+            }).catch(() => {});
+        }
 
         return { ok: true, importados: resultado.importados, auto_conciliado: autoConciliado, payment: mapped };
     }
@@ -522,6 +640,9 @@ class MercadoPagoService {
         if (!remitoIdNum || !payment || !payment.id) {
             throw new Error('Datos insuficientes para confirmar el pago del remito.');
         }
+        if (payment.tipo_movimiento === 'salida') {
+            throw new Error('No se puede imputar una transferencia saliente como pago de un remito.');
+        }
 
         const remito = await db.one('SELECT id, numero, cliente_id, total, estado_pago FROM remitos WHERE id = $1', [remitoIdNum]);
         if (!remito) {
@@ -554,9 +675,9 @@ class MercadoPagoService {
         if (!movConc) {
             const { row } = await db.run(`
                 INSERT INTO conciliaciones_bancarias (
-                    fecha_movimiento, cuenta_origen, descripcion, monto, comprobante_nro,
+                    fecha_movimiento, cuenta_origen, tipo_movimiento, descripcion, monto, comprobante_nro,
                     titular, cuit, remito_id, cliente_id, estado, diferencia, observaciones
-                ) VALUES ($1, 'mercadopago', $2, $3, $4, $5, $6, $7, $8, 'pendiente', $9, $10)
+                ) VALUES ($1, 'mercadopago', 'entrada', $2, $3, $4, $5, $6, $7, $8, 'pendiente', $9, $10)
                 RETURNING *
             `, [
                 fechaMov,

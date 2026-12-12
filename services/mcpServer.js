@@ -17,6 +17,7 @@ const {
 } = require('@modelcontextprotocol/sdk/types.js');
 const db = require('../db/pool');
 const WebSearchService = require('./webSearchService');
+const PushService = require('./pushService');
 
 class MixPointMCPServer {
     constructor() {
@@ -653,6 +654,15 @@ class MixPointMCPServer {
         // Emitir por Socket.io a la red en vivo
         if (emitirConsultaJarvisAEquipo) {
             emitirConsultaJarvisAEquipo(consultaObj);
+        }
+
+        if (idFinal) {
+            PushService.enviarAUsuario(idFinal, {
+                titulo: '🤖 J.A.R.V.I.S. te consulta',
+                mensaje: consulta,
+                url: '/',
+                tag: `jarvis-consulta-${row.id}`
+            }).catch(() => {});
         }
 
         return {

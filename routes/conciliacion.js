@@ -15,6 +15,10 @@ router.get('/metricas', async (req, res, next) => {
             SELECT
                 COALESCE(SUM(CASE WHEN estado = 'pendiente' THEN monto ELSE 0 END), 0) as monto_pendiente,
                 COUNT(CASE WHEN estado = 'pendiente' THEN 1 END)::int as cantidad_pendientes,
+                COALESCE(SUM(CASE WHEN estado = 'pendiente' AND COALESCE(tipo_movimiento, 'entrada') = 'entrada' THEN monto ELSE 0 END), 0) as monto_pendiente_entradas,
+                COUNT(CASE WHEN estado = 'pendiente' AND COALESCE(tipo_movimiento, 'entrada') = 'entrada' THEN 1 END)::int as cantidad_pendientes_entradas,
+                COALESCE(SUM(CASE WHEN estado = 'pendiente' AND tipo_movimiento = 'salida' THEN monto ELSE 0 END), 0) as monto_pendiente_salidas,
+                COUNT(CASE WHEN estado = 'pendiente' AND tipo_movimiento = 'salida' THEN 1 END)::int as cantidad_pendientes_salidas,
                 COALESCE(SUM(CASE WHEN estado = 'conciliado' AND fecha_movimiento >= DATE_TRUNC('month', CURRENT_DATE) THEN monto ELSE 0 END), 0) as monto_conciliado_mes,
                 COUNT(CASE WHEN estado = 'conciliado' AND fecha_movimiento >= DATE_TRUNC('month', CURRENT_DATE) THEN 1 END)::int as cantidad_conciliados_mes
             FROM conciliaciones_bancarias
@@ -31,11 +35,12 @@ router.get('/metricas', async (req, res, next) => {
  */
 router.get('/', async (req, res, next) => {
     try {
-        const { estado = 'pendiente', cuenta_origen, limit = 100 } = req.query;
+        const { estado = 'pendiente', cuenta_origen, tipo_movimiento, limit = 100 } = req.query;
 
         let query = `
             SELECT 
                 cb.*,
+                COALESCE(cb.tipo_movimiento, 'entrada') as tipo_movimiento,
                 c.razon_social as cliente_nombre,
                 c.saldo_cuenta as cliente_saldo,
                 r.numero as remito_numero,
@@ -55,6 +60,11 @@ router.get('/', async (req, res, next) => {
         if (cuenta_origen) {
             params.push(cuenta_origen);
             query += ` AND cb.cuenta_origen = $${params.length}`;
+        }
+
+        if (tipo_movimiento === 'entrada' || tipo_movimiento === 'salida') {
+            params.push(tipo_movimiento);
+            query += ` AND COALESCE(cb.tipo_movimiento, 'entrada') = $${params.length}`;
         }
 
         query += ` ORDER BY cb.fecha_movimiento DESC, cb.id DESC LIMIT $${params.length + 1}`;
@@ -79,7 +89,7 @@ router.post('/importar', async (req, res, next) => {
 
         const movimientosParseados = ConciliacionService.parsearExtracto(contenido);
         if (movimientosParseados.length === 0) {
-            return res.status(400).json({ error: 'No se encontraron movimientos válidos de crédito en el texto proporcionado.' });
+            return res.status(400).json({ error: 'No se encontraron movimientos válidos en el texto proporcionado.' });
         }
 
         const resultado = await ConciliacionService.importarYCruzar(movimientosParseados, cuenta_origen);
@@ -120,7 +130,9 @@ router.post('/conciliar-masivo', async (req, res, next) => {
         const pendientesConSugerencia = await db.all(`
             SELECT id, cliente_id, remito_id, monto, cuenta_origen, comprobante_nro
             FROM conciliaciones_bancarias
-            WHERE estado = 'pendiente' AND cliente_id IS NOT NULL
+            WHERE estado = 'pendiente'
+              AND cliente_id IS NOT NULL
+              AND COALESCE(tipo_movimiento, 'entrada') = 'entrada'
         `);
 
         let conciladosCount = 0;

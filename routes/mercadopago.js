@@ -32,8 +32,9 @@ router.use(requireAuth);
 router.get('/pagos-recientes', async (req, res, next) => {
     try {
         const horas = Number(req.query.horas) || 24;
-        const limite = Number(req.query.limite) || 30;
-        const data = await MercadoPagoService.obtenerPagosRecientes({ horas, limite });
+        const limite = Number(req.query.limite) || 50;
+        const tipo = req.query.tipo || 'todos';
+        const data = await MercadoPagoService.obtenerPagosRecientes({ horas, limite, tipo });
         res.json(data);
     } catch (err) {
         next(err);

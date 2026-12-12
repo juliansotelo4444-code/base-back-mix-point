@@ -365,6 +365,8 @@ CREATE INDEX IF NOT EXISTS idx_sync_logs_fecha ON sync_logs(fecha DESC);
 CREATE INDEX IF NOT EXISTS idx_conciliaciones_estado ON conciliaciones_bancarias(estado);
 CREATE INDEX IF NOT EXISTS idx_conciliaciones_fecha ON conciliaciones_bancarias(fecha_movimiento DESC);
 CREATE INDEX IF NOT EXISTS idx_conciliaciones_remito ON conciliaciones_bancarias(remito_id);
+ALTER TABLE conciliaciones_bancarias ADD COLUMN IF NOT EXISTS tipo_movimiento TEXT NOT NULL DEFAULT 'entrada';
+CREATE INDEX IF NOT EXISTS idx_conciliaciones_tipo ON conciliaciones_bancarias(tipo_movimiento, estado);
 CREATE INDEX IF NOT EXISTS idx_notificaciones_leida ON notificaciones(leida, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_notificaciones_fecha ON notificaciones(created_at DESC);
 
@@ -609,9 +611,30 @@ ALTER TABLE clientes ADD COLUMN IF NOT EXISTS lng DOUBLE PRECISION;
 ALTER TABLE remitos ADD COLUMN IF NOT EXISTS lat DOUBLE PRECISION;
 ALTER TABLE remitos ADD COLUMN IF NOT EXISTS lng DOUBLE PRECISION;
 ALTER TABLE remitos ADD COLUMN IF NOT EXISTS repartidor_asignado_id INTEGER REFERENCES usuarios(id) ON DELETE SET NULL;
+ALTER TABLE remitos ADD COLUMN IF NOT EXISTS tracking_token TEXT;
 
 CREATE INDEX IF NOT EXISTS idx_remitos_repartidor ON remitos(repartidor_asignado_id);
 CREATE INDEX IF NOT EXISTS idx_remitos_coords ON remitos(lat, lng) WHERE lat IS NOT NULL AND lng IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_remitos_tracking_token ON remitos(tracking_token) WHERE tracking_token IS NOT NULL;
+
+-- ---------------------------------------------------------
+-- SUSCRIPCIONES WEB PUSH (NOTIFICACIONES AL CELULAR / PWA)
+-- ---------------------------------------------------------
+CREATE TABLE IF NOT EXISTS push_subscriptions (
+    id          SERIAL PRIMARY KEY,
+    usuario_id  INTEGER NOT NULL REFERENCES usuarios(id) ON DELETE CASCADE,
+    endpoint    TEXT NOT NULL UNIQUE,
+    p256dh      TEXT NOT NULL,
+    auth        TEXT NOT NULL,
+    user_agent  TEXT,
+    activa      BOOLEAN NOT NULL DEFAULT TRUE,
+    created_at  TIMESTAMP NOT NULL DEFAULT NOW(),
+    updated_at  TIMESTAMP NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_push_subs_usuario
+    ON push_subscriptions(usuario_id) WHERE activa = TRUE;
+
 
 
 

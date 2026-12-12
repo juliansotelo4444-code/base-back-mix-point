@@ -2,9 +2,78 @@ const express = require('express');
 const { requireAuth } = require('../middleware/auth');
 const db = require('../db/pool');
 const AlertasService = require('../services/alertasService');
+const PushService = require('../services/pushService');
 
 const router = express.Router();
 router.use(requireAuth);
+
+/**
+ * Clave pública VAPID + estado de suscripciones del usuario actual
+ */
+router.get('/push/public-key', async (req, res, next) => {
+    try {
+        const [publicKey, suscripciones_activas] = await Promise.all([
+            PushService.obtenerPublicKey(),
+            PushService.contarSuscripcionesUsuario(req.usuario.id)
+        ]);
+        res.json({ ok: true, publicKey, suscripciones_activas });
+    } catch (err) {
+        next(err);
+    }
+});
+
+/**
+ * Registrar suscripción Web Push del celular / dispositivo
+ */
+router.post('/push/suscribir', async (req, res, next) => {
+    try {
+        const { subscription } = req.body || {};
+        const sub = await PushService.guardarSuscripcion({
+            usuarioId: req.usuario.id,
+            subscription,
+            userAgent: req.get('user-agent') || ''
+        });
+        res.status(201).json({ ok: true, suscripcion: sub });
+    } catch (err) {
+        if (err.message.includes('incompletos')) {
+            return res.status(400).json({ error: err.message });
+        }
+        next(err);
+    }
+});
+
+/**
+ * Eliminar suscripción Web Push del dispositivo actual
+ */
+router.post('/push/desuscribir', async (req, res, next) => {
+    try {
+        const { endpoint } = req.body || {};
+        const eliminadas = await PushService.eliminarSuscripcion({
+            usuarioId: req.usuario.id,
+            endpoint: endpoint || null
+        });
+        res.json({ ok: true, eliminadas });
+    } catch (err) {
+        next(err);
+    }
+});
+
+/**
+ * Enviar notificación push de prueba al usuario autenticado
+ */
+router.post('/push/probar', async (req, res, next) => {
+    try {
+        const resultado = await PushService.enviarAUsuario(req.usuario.id, {
+            titulo: '🔔 ¡Notificaciones activadas en Mix Point!',
+            mensaje: 'Ya vas a recibir alertas en este celular en tiempo real.',
+            url: '/mi-ruta',
+            tag: 'mixpoint-test'
+        });
+        res.json({ ok: true, ...resultado });
+    } catch (err) {
+        next(err);
+    }
+});
 
 /**
  * Obtener notificaciones recientes y contador de no leídas

@@ -22,7 +22,11 @@ try {
 } catch (err) {
     console.warn('[Server] compresión HTTP desactivada:', err.message);
 }
-app.use(cors());
+const corsOrigins = process.env.CORS_ORIGINS
+    ? process.env.CORS_ORIGINS.split(',').map((s) => s.trim()).filter(Boolean)
+    : null;
+
+app.use(cors(corsOrigins ? { origin: corsOrigins, credentials: true } : undefined));
 app.use(express.json({ limit: '10mb' }));
 app.use(morgan('dev'));
 
@@ -59,6 +63,7 @@ app.use('/api/jarvis', require('./routes/jarvis'));
 app.use('/api/audit-logs', require('./routes/auditLogs'));
 app.use('/api/deposito', require('./routes/deposito'));
 app.use('/api/retencion', require('./routes/retencion'));
+app.use('/api/public/tracking', require('./routes/tracking'));
 
 // Servir frontend compilado y resolver 404 en recargas de rutas SPA
 const path = require('path');

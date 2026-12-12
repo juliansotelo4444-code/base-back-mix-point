@@ -1,4 +1,9 @@
 const jwt = require('jsonwebtoken');
+
+if (process.env.NODE_ENV === 'production' && !process.env.JWT_SECRET) {
+    console.warn('⚠️ [Seguridad] JWT_SECRET no está definido en producción. Configurá JWT_SECRET en las variables de entorno.');
+}
+
 const SECRET = process.env.JWT_SECRET || 'cambiar-este-secreto-en-produccion';
 
 function requireAuth(req, res, next) {

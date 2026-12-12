@@ -27,7 +27,9 @@ class ConciliacionService {
 
         // Detectar columnas clave
         const colFecha = headers.findIndex(h => h.includes('fecha') || h.includes('date'));
-        const colMonto = headers.findIndex(h => h.includes('monto') || h.includes('importe') || h.includes('credito') || h.includes('neto') || h.includes('amount'));
+        const colDebito = headers.findIndex(h => h.includes('debito') || h.includes('débito') || h.includes('egreso') || h.includes('salida'));
+        const colCredito = headers.findIndex(h => h.includes('credito') || h.includes('crédito') || h.includes('ingreso') || h.includes('entrada'));
+        const colMonto = headers.findIndex(h => h.includes('monto') || h.includes('importe') || h.includes('neto') || h.includes('amount') || h.includes('valor'));
         const colDesc = headers.findIndex(h => h.includes('descrip') || h.includes('concepto') || h.includes('motivo') || h.includes('detalle'));
         const colComp = headers.findIndex(h => h.includes('comprobante') || h.includes('operacion') || h.includes('id') || h.includes('referencia'));
         const colTitular = headers.findIndex(h => h.includes('titular') || h.includes('nombre') || h.includes('contraparte') || h.includes('remitente'));
@@ -37,9 +39,32 @@ class ConciliacionService {
             const rawCols = (sep === ',' ? parseCSVLine(lineas[i]) : lineas[i].split(sep)).map(c => c.trim().replace(/^["']|["']$/g, ''));
             if (rawCols.length < 2) continue;
 
-            const montoRaw = colMonto !== -1 ? rawCols[colMonto] : '';
-            const monto = sanitizarNumero(montoRaw);
-            // Solo conciliar ingresos / créditos mayores a 0
+            let monto = 0;
+            let tipoMov = 'entrada';
+
+            if (colDebito !== -1 || colCredito !== -1) {
+                const deb = colDebito !== -1 ? Math.abs(sanitizarNumero(rawCols[colDebito])) : 0;
+                const cred = colCredito !== -1 ? Math.abs(sanitizarNumero(rawCols[colCredito])) : 0;
+                if (deb > 0 && cred === 0) {
+                    monto = deb;
+                    tipoMov = 'salida';
+                } else if (cred > 0) {
+                    monto = cred;
+                    tipoMov = 'entrada';
+                }
+            }
+
+            if (monto === 0 && colMonto !== -1) {
+                const rawMonto = sanitizarNumero(rawCols[colMonto]);
+                if (rawMonto < 0) {
+                    monto = Math.abs(rawMonto);
+                    tipoMov = 'salida';
+                } else if (rawMonto > 0) {
+                    monto = rawMonto;
+                    tipoMov = 'entrada';
+                }
+            }
+
             if (monto <= 0) continue;
 
             let fecha = colFecha !== -1 ? rawCols[colFecha] : '';
@@ -60,6 +85,7 @@ class ConciliacionService {
             movimientos.push({
                 fecha_movimiento: fecha.slice(0, 10),
                 monto,
+                tipo_movimiento: tipoMov,
                 descripcion: colDesc !== -1 ? rawCols[colDesc] : '',
                 comprobante_nro: colComp !== -1 ? rawCols[colComp] : '',
                 titular: colTitular !== -1 ? rawCols[colTitular] : '',
@@ -68,6 +94,60 @@ class ConciliacionService {
         }
 
         return movimientos;
+    }
+
+    static _buscarSugerencia(mov, clientes, remitosPendientes) {
+        let remitoSugerido = null;
+        let clienteSugerido = null;
+        let confianza = 0;
+        let observaciones = '';
+
+        const textoBusqueda = `${mov.descripcion || ''} ${mov.titular || ''} ${mov.comprobante_nro || ''}`.toLowerCase();
+
+        // 1. Coincidencia por Número de Remito en comprobante o descripción
+        const remitoPorTexto = remitosPendientes.find(r =>
+            textoBusqueda.includes(r.numero.toLowerCase()) ||
+            (r.numero.replace(/\D/g, '') && textoBusqueda.includes(r.numero.replace(/\D/g, '')))
+        );
+
+        if (remitoPorTexto) {
+            remitoSugerido = remitoPorTexto;
+            clienteSugerido = clientes.find(c => c.id === remitoPorTexto.cliente_id);
+            confianza = 95;
+            observaciones = `Coincidencia directa por nro de remito: ${remitoPorTexto.numero}`;
+        } else {
+            // 2. Coincidencia por Monto Exacto con Remito
+            const remitoPorMonto = remitosPendientes.find(r => Math.abs(Number(r.total) - mov.monto) < 1.00);
+
+            // 3. Coincidencia por Nombre de Cliente
+            let clientePorNombre = null;
+            for (const c of clientes) {
+                const palabras = c.razon_social.toLowerCase().split(' ').filter(w => w.length > 3);
+                const match = palabras.some(p => textoBusqueda.includes(p));
+                if (match) {
+                    clientePorNombre = c;
+                    break;
+                }
+            }
+
+            if (remitoPorMonto && clientePorNombre && remitoPorMonto.cliente_id === clientePorNombre.id) {
+                remitoSugerido = remitoPorMonto;
+                clienteSugerido = clientePorNombre;
+                confianza = 90;
+                observaciones = 'Coincidencia exacta de monto y nombre de cliente.';
+            } else if (remitoPorMonto) {
+                remitoSugerido = remitoPorMonto;
+                clienteSugerido = clientes.find(c => c.id === remitoPorMonto.cliente_id);
+                confianza = 75;
+                observaciones = `Monto exacto ($${mov.monto}) coincide con remito ${remitoPorMonto.numero} de ${remitoPorMonto.cliente_nombre}.`;
+            } else if (clientePorNombre) {
+                clienteSugerido = clientePorNombre;
+                confianza = 60;
+                observaciones = `Identificado cliente ${clientePorNombre.razon_social} por nombre en la transferencia.`;
+            }
+        }
+
+        return { remitoSugerido, clienteSugerido, confianza, observaciones };
     }
 
     /**
@@ -85,63 +165,78 @@ class ConciliacionService {
         `);
 
         const insertados = [];
+        let actualizados = 0;
 
         for (const mov of movimientos) {
+            const tipoMov = mov.tipo_movimiento === 'salida' ? 'salida' : 'entrada';
+
             // Verificar si el comprobante ya fue importado
             if (mov.comprobante_nro) {
-                const existe = await db.one('SELECT id FROM conciliaciones_bancarias WHERE comprobante_nro = $1 AND cuenta_origen = $2', [mov.comprobante_nro, cuentaOrigen]);
-                if (existe) continue;
+                const existe = await db.one(
+                    'SELECT id, tipo_movimiento, titular, estado FROM conciliaciones_bancarias WHERE comprobante_nro = $1 AND cuenta_origen = $2',
+                    [mov.comprobante_nro, cuentaOrigen]
+                );
+                if (existe) {
+                    const cambioTipo = existe.tipo_movimiento !== tipoMov;
+                    const cambioTitular = mov.titular && mov.titular !== existe.titular;
+                    if (cambioTipo || cambioTitular) {
+                        if (tipoMov === 'salida' && existe.estado === 'pendiente') {
+                            await db.run(`
+                                UPDATE conciliaciones_bancarias
+                                SET tipo_movimiento = $1,
+                                    titular = COALESCE($2, titular),
+                                    remito_id = NULL,
+                                    cliente_id = NULL,
+                                    diferencia = 0,
+                                    observaciones = 'Transferencia / pago saliente'
+                                WHERE id = $3
+                            `, [tipoMov, mov.titular || null, existe.id]);
+                        } else if (tipoMov === 'entrada' && cambioTipo && existe.estado === 'pendiente') {
+                            const sug = this._buscarSugerencia(mov, clientes, remitosPendientes);
+                            const diff = sug.remitoSugerido ? (mov.monto - Number(sug.remitoSugerido.total)) : 0;
+                            await db.run(`
+                                UPDATE conciliaciones_bancarias
+                                SET tipo_movimiento = 'entrada',
+                                    titular = COALESCE($1, titular),
+                                    remito_id = $2,
+                                    cliente_id = $3,
+                                    diferencia = $4,
+                                    observaciones = $5
+                                WHERE id = $6
+                            `, [
+                                mov.titular || null,
+                                sug.remitoSugerido ? sug.remitoSugerido.id : null,
+                                sug.clienteSugerido ? sug.clienteSugerido.id : null,
+                                diff,
+                                sug.observaciones || null,
+                                existe.id
+                            ]);
+                        } else {
+                            await db.run(`
+                                UPDATE conciliaciones_bancarias
+                                SET tipo_movimiento = $1,
+                                    titular = COALESCE($2, titular)
+                                WHERE id = $3
+                            `, [tipoMov, mov.titular || null, existe.id]);
+                        }
+                        actualizados += 1;
+                    }
+                    continue;
+                }
             }
 
-            // Algoritmo de Coincidencia Inteligente
+            // Algoritmo de Coincidencia Inteligente (solo para entradas/cobros de clientes)
             let remitoSugerido = null;
             let clienteSugerido = null;
             let confianza = 0; // 0 a 100
-            let observaciones = '';
+            let observaciones = tipoMov === 'salida' ? 'Transferencia / pago saliente' : '';
 
-            const textoBusqueda = `${mov.descripcion || ''} ${mov.titular || ''} ${mov.comprobante_nro || ''}`.toLowerCase();
-
-            // 1. Coincidencia por Número de Remito en comprobante o descripción
-            const remitoPorTexto = remitosPendientes.find(r => 
-                textoBusqueda.includes(r.numero.toLowerCase()) || 
-                (r.numero.replace(/\D/g, '') && textoBusqueda.includes(r.numero.replace(/\D/g, '')))
-            );
-
-            if (remitoPorTexto) {
-                remitoSugerido = remitoPorTexto;
-                clienteSugerido = clientes.find(c => c.id === remitoPorTexto.cliente_id);
-                confianza = 95;
-                observaciones = `Coincidencia directa por nro de remito: ${remitoPorTexto.numero}`;
-            } else {
-                // 2. Coincidencia por Monto Exacto con Remito
-                const remitoPorMonto = remitosPendientes.find(r => Math.abs(Number(r.total) - mov.monto) < 1.00);
-
-                // 3. Coincidencia por Nombre de Cliente
-                let clientePorNombre = null;
-                for (const c of clientes) {
-                    const palabras = c.razon_social.toLowerCase().split(' ').filter(w => w.length > 3);
-                    const match = palabras.some(p => textoBusqueda.includes(p));
-                    if (match) {
-                        clientePorNombre = c;
-                        break;
-                    }
-                }
-
-                if (remitoPorMonto && clientePorNombre && remitoPorMonto.cliente_id === clientePorNombre.id) {
-                    remitoSugerido = remitoPorMonto;
-                    clienteSugerido = clientePorNombre;
-                    confianza = 90;
-                    observaciones = 'Coincidencia exacta de monto y nombre de cliente.';
-                } else if (remitoPorMonto) {
-                    remitoSugerido = remitoPorMonto;
-                    clienteSugerido = clientes.find(c => c.id === remitoPorMonto.cliente_id);
-                    confianza = 75;
-                    observaciones = `Monto exacto ($${mov.monto}) coincide con remito ${remitoPorMonto.numero} de ${remitoPorMonto.cliente_nombre}.`;
-                } else if (clientePorNombre) {
-                    clienteSugerido = clientePorNombre;
-                    confianza = 60;
-                    observaciones = `Identificado cliente ${clientePorNombre.razon_social} por nombre en la transferencia.`;
-                }
+            if (tipoMov === 'entrada') {
+                const sug = this._buscarSugerencia(mov, clientes, remitosPendientes);
+                remitoSugerido = sug.remitoSugerido;
+                clienteSugerido = sug.clienteSugerido;
+                confianza = sug.confianza;
+                observaciones = sug.observaciones;
             }
 
             const estado = 'pendiente';
@@ -149,13 +244,14 @@ class ConciliacionService {
 
             const { row } = await db.run(`
                 INSERT INTO conciliaciones_bancarias (
-                    fecha_movimiento, cuenta_origen, descripcion, monto, comprobante_nro,
+                    fecha_movimiento, cuenta_origen, tipo_movimiento, descripcion, monto, comprobante_nro,
                     titular, cuit, remito_id, cliente_id, estado, diferencia, observaciones
-                ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+                ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
                 RETURNING *
             `, [
                 mov.fecha_movimiento,
                 cuentaOrigen,
+                tipoMov,
                 mov.descripcion || null,
                 mov.monto,
                 mov.comprobante_nro || null,
@@ -174,6 +270,7 @@ class ConciliacionService {
         return {
             total_procesados: movimientos.length,
             importados: insertados.length,
+            actualizados,
             items: insertados
         };
     }
@@ -187,6 +284,7 @@ class ConciliacionService {
         return await db.transaction(async (tx) => {
             const mov = await tx.one('SELECT * FROM conciliaciones_bancarias WHERE id = $1', [conciliacion_id]);
             if (!mov) throw new Error('Movimiento de conciliación no encontrado.');
+            if (mov.tipo_movimiento === 'salida') throw new Error('No se puede conciliar como cobro de cliente una transferencia saliente.');
             if (mov.estado === 'conciliado') throw new Error('Este movimiento ya se encuentra conciliado.');
 
             const cId = cliente_id || mov.cliente_id;

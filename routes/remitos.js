@@ -1,4 +1,5 @@
 const express = require('express');
+const crypto = require('crypto');
 const db = require('../db/pool');
 const { requireAuth } = require('../middleware/auth');
 const { generarNumero } = require('../utils/numerador');
@@ -6,7 +7,8 @@ const AlertasService = require('../services/alertasService');
 const AuditService = require('../services/auditService');
 const { emitirEventoDeposito } = require('../socket');
 const WebhookService = require('../services/webhookService');
-const { geocodeAddress, geocodificarYGuardarEnFondo, sleep } = require('../utils/geocoding');
+const PushService = require('../services/pushService');
+const { geocodeAddress, geocodificarYGuardarEnFondo, extraerLocalidad, sleep } = require('../utils/geocoding');
 
 // Retorna la fecha de hoy 'YYYY-MM-DD' en la zona horaria de Argentina (America/Argentina/Buenos_Aires)
 function getFechaHoyBuenosAires() {
@@ -27,12 +29,26 @@ router.get('/', async (req, res, next) => {
         const { cliente_id, desde, hasta, estado, estado_pago } = req.query;
         const repartidorFiltro = req.query.repartidor_asignado_id ?? req.query.assignedDriverId ?? req.query.assigned_driver_id;
         let sql = `
-            SELECT r.*, c.razon_social as cliente_nombre, c.telefono as cliente_telefono,
+            SELECT r.id, r.numero, r.cliente_id, r.fecha, r.direccion_entrega, r.estado,
+                   r.stock_descontado, r.descuento_porcentaje, r.descuento_monto,
+                   r.transportista, r.bultos, r.peso_kg, r.valor_declarado, r.observaciones,
+                   r.total, r.usuario_id, r.operario_asignado_id, r.repartidor_asignado_id,
+                   r.tracking_token, r.created_at,
+                   CASE
+                       WHEN r.datos_despacho ? 'entrega'
+                           THEN jsonb_set(r.datos_despacho, '{entrega}', (r.datos_despacho->'entrega') - 'foto_entrega')
+                       ELSE r.datos_despacho
+                   END as datos_despacho,
+                   ((r.datos_despacho->'entrega'->>'foto_entrega') IS NOT NULL
+                       AND (r.datos_despacho->'entrega'->>'foto_entrega') <> '') as tiene_foto_entrega,
+                   c.razon_social as cliente_nombre, c.telefono as cliente_telefono,
                    c.direccion as cliente_direccion, c.localidad as cliente_localidad,
+                   c.saldo_cuenta as cliente_saldo_cuenta,
                    c.lat as cliente_lat, c.lng as cliente_lng,
                    COALESCE(r.lat, c.lat) as lat,
                    COALESCE(r.lng, c.lng) as lng,
                    rep.nombre as repartidor_nombre, rep.email as repartidor_email,
+                   (SELECT COUNT(*) FROM remito_items ri WHERE ri.remito_id = r.id)::int as items_cantidad,
                    COALESCE(r.estado_pago, 'pendiente') as estado_pago,
                    (r.estado_pago = 'pagado' OR EXISTS (
                        SELECT 1 FROM conciliaciones_bancarias cb 
@@ -176,20 +192,21 @@ router.post('/', async (req, res, next) => {
             const numero = await generarNumero('remitos', 'REM', tx);
 
             const fechaEmision = (fecha && String(fecha).trim()) ? String(fecha).slice(0, 10) : getFechaHoyBuenosAires();
+            const trackingToken = crypto.randomBytes(6).toString('hex');
 
             const { row } = await tx.run(`
                 INSERT INTO remitos (
                     numero, cliente_id, fecha, direccion_entrega, transportista,
                     bultos, peso_kg, valor_declarado, datos_despacho,
                     observaciones, total, estado, stock_descontado, descuento_porcentaje, descuento_monto, usuario_id,
-                    repartidor_asignado_id, lat, lng
-                ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19) RETURNING id
+                    repartidor_asignado_id, lat, lng, tracking_token
+                ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20) RETURNING id
             `, [
                 numero, cliente_id, fechaEmision,
                 direccion_entrega || null, transportista || null,
                 bultosFinal, pesoFinal, valorFinal, JSON.stringify(datos_despacho || {}),
                 observaciones || null, total, estadoFinal, debeDescontar, descPorc, montoDesc, req.usuario.id,
-                repartidorIdFinal, latFinal, lngFinal
+                repartidorIdFinal, latFinal, lngFinal, trackingToken
             ]);
 
             const rId = row.id;
@@ -906,13 +923,22 @@ router.post('/hoja-de-ruta', async (req, res, next) => {
             ORDER BY c.localidad ASC, r.fecha ASC, r.id ASC
         `, [ids]);
 
+        const todosItems = remitos.length > 0 ? await db.all(`
+            SELECT ri.*, p.nombre as producto_nombre, p.codigo as producto_codigo, p.unidad_medida
+            FROM remito_items ri
+            JOIN productos p ON p.id = ri.producto_id
+            WHERE ri.remito_id = ANY($1::int[])
+            ORDER BY ri.id ASC
+        `, [remitos.map((r) => r.id)]) : [];
+
+        const itemsPorRemito = new Map();
+        for (const it of todosItems) {
+            const lista = itemsPorRemito.get(it.remito_id) || [];
+            lista.push(it);
+            itemsPorRemito.set(it.remito_id, lista);
+        }
         for (const r of remitos) {
-            r.items = await db.all(`
-                SELECT ri.*, p.nombre as producto_nombre, p.codigo as producto_codigo, p.unidad_medida
-                FROM remito_items ri
-                JOIN productos p ON p.id = ri.producto_id
-                WHERE ri.remito_id = $1
-            `, [r.id]);
+            r.items = itemsPorRemito.get(r.id) || [];
         }
 
         const picking = await db.all(`
@@ -1006,6 +1032,15 @@ router.put('/:id/repartidor', async (req, res, next) => {
             repartidor_nombre: driverUser?.nombre || null
         });
 
+        if (driverId && driverId !== remito.repartidor_asignado_id) {
+            PushService.enviarAUsuario(driverId, {
+                titulo: '🚚 Nuevo pedido en tu ruta',
+                mensaje: `Remito ${actualizado.numero} · ${actualizado.cliente_nombre || 'Cliente'}`,
+                url: '/mi-ruta',
+                tag: `ruta-${remitoId}`
+            }).catch(() => {});
+        }
+
         res.json(actualizado);
     } catch (err) { next(err); }
 });
@@ -1057,20 +1092,112 @@ router.put('/:id/ubicacion', async (req, res, next) => {
 });
 
 /**
+ * POST /api/remitos/:id/geocodificar
+ * Permite corregir la dirección/localidad de un remito y geocodificarla al instante
+ */
+router.post('/:id/geocodificar', async (req, res, next) => {
+    try {
+        const remitoId = Number(req.params.id);
+        if (!remitoId) return res.status(400).json({ error: 'ID de remito inválido.' });
+
+        const remito = await db.one(`
+            SELECT r.id, r.numero, r.cliente_id, r.direccion_entrega,
+                   c.direccion AS cliente_direccion, c.localidad AS cliente_localidad
+            FROM remitos r
+            JOIN clientes c ON c.id = r.cliente_id
+            WHERE r.id = $1
+        `, [remitoId]);
+        if (!remito) return res.status(404).json({ error: 'Remito no encontrado.' });
+
+        const {
+            direccion_entrega,
+            localidad,
+            actualizar_cliente = true
+        } = req.body || {};
+
+        const nuevaDir = direccion_entrega !== undefined
+            ? String(direccion_entrega).trim()
+            : String(remito.direccion_entrega || remito.cliente_direccion || '').trim();
+        const nuevaLocRaw = localidad !== undefined
+            ? String(localidad).trim()
+            : String(remito.cliente_localidad || '').trim();
+        const locFinal = nuevaLocRaw || extraerLocalidad(nuevaDir, '');
+
+        if (direccion_entrega !== undefined) {
+            await db.run('UPDATE remitos SET direccion_entrega = $1 WHERE id = $2', [nuevaDir, remitoId]);
+            if (actualizar_cliente && remito.cliente_id && nuevaDir) {
+                await db.run(
+                    'UPDATE clientes SET direccion = COALESCE(NULLIF($1, \'\'), direccion), localidad = COALESCE(NULLIF($2, \'\'), localidad) WHERE id = $3',
+                    [nuevaDir, locFinal, remito.cliente_id]
+                );
+            }
+        }
+
+        const coords = await geocodeAddress(nuevaDir, locFinal);
+        if (!coords) {
+            return res.json({
+                ok: false,
+                id: remitoId,
+                direccion_entrega: nuevaDir,
+                cliente_localidad: locFinal,
+                motivo: 'No se encontró esa dirección. Probá escribiendo "Calle Altura, Localidad".'
+            });
+        }
+
+        await db.run('UPDATE remitos SET lat = $1, lng = $2 WHERE id = $3', [coords.lat, coords.lng, remitoId]);
+        if (actualizar_cliente && remito.cliente_id) {
+            await db.run('UPDATE clientes SET lat = $1, lng = $2 WHERE id = $3', [coords.lat, coords.lng, remito.cliente_id]);
+        }
+
+        AuditService.registrar({
+            usuario_id: req.usuario.id,
+            accion: 'GEOCODIFICO_REMITO',
+            entidad: 'remitos',
+            entidad_id: remitoId,
+            detalles: { numero: remito.numero, direccion: nuevaDir, localidad: locFinal, lat: coords.lat, lng: coords.lng, fuente: coords.fuente, precision: coords.precision },
+            ip_origen: AuditService.extraerIp(req)
+        }).catch(() => {});
+
+        emitirEventoDeposito('remito:ubicacion_actualizada', {
+            id: remitoId,
+            numero: remito.numero,
+            lat: coords.lat,
+            lng: coords.lng,
+            direccion_entrega: nuevaDir
+        });
+
+        res.json({
+            ok: true,
+            id: remitoId,
+            lat: coords.lat,
+            lng: coords.lng,
+            precision: coords.precision,
+            fuente: coords.fuente,
+            displayName: coords.displayName,
+            direccion_entrega: nuevaDir,
+            cliente_localidad: locFinal
+        });
+    } catch (err) { next(err); }
+});
+
+/**
  * POST /api/remitos/geocodificar-pendientes
- * Geocodifica pedidos activos que aún no tienen lat/lng respetando 1 req/seg en Nominatim
+ * Geocodifica pedidos activos sin coordenadas usando motor Argentina v2 (Georef + Photon + Nominatim)
  */
 router.post('/geocodificar-pendientes', async (req, res, next) => {
     try {
-        const limite = Math.min(40, Math.max(1, Number(req.body?.limite) || 25));
+        const limite = Math.min(60, Math.max(1, Number(req.body?.limite) || 40));
+        const forzarTodos = Boolean(req.body?.forzar_todos);
+
         const pendientes = await db.all(`
             SELECT r.id, r.numero, r.cliente_id, r.direccion_entrega,
+                   r.lat AS remito_lat, r.lng AS remito_lng,
                    c.direccion as cliente_direccion, c.localidad as cliente_localidad,
                    c.lat as cliente_lat, c.lng as cliente_lng
             FROM remitos r
             JOIN clientes c ON c.id = r.cliente_id
             WHERE r.estado IN ('pendiente', 'en_preparacion', 'esperando_pago', 'en_camino')
-              AND r.lat IS NULL AND c.lat IS NULL
+              ${forzarTodos ? '' : 'AND r.lat IS NULL'}
             ORDER BY r.fecha DESC, r.id DESC
             LIMIT $1
         `, [limite]);
@@ -1083,8 +1210,16 @@ router.post('/geocodificar-pendientes', async (req, res, next) => {
         for (let i = 0; i < pendientes.length; i++) {
             const p = pendientes[i];
             const dir = (p.direccion_entrega || p.cliente_direccion || '').trim();
-            const loc = (p.cliente_localidad || '').trim();
+            const loc = (p.cliente_localidad || extraerLocalidad(dir, '')).trim();
             const cacheKey = `${dir.toLowerCase()}|${loc.toLowerCase()}`;
+
+            // Si el cliente ya tiene coordenadas válidas y no estamos forzando re-geocodificación, copiarlas al remito
+            if (!forzarTodos && p.cliente_lat != null && p.cliente_lng != null && dir === (p.cliente_direccion || '').trim()) {
+                await db.run('UPDATE remitos SET lat = $1, lng = $2 WHERE id = $3', [p.cliente_lat, p.cliente_lng, p.id]);
+                geocodificados++;
+                detalles.push({ id: p.id, numero: p.numero, ok: true, lat: p.cliente_lat, lng: p.cliente_lng, precision: 'cliente' });
+                continue;
+            }
 
             if (!dir && !loc) {
                 sinResultados++;
@@ -1096,7 +1231,7 @@ router.post('/geocodificar-pendientes', async (req, res, next) => {
             if (cacheDir.has(cacheKey)) {
                 coords = cacheDir.get(cacheKey);
             } else {
-                if (i > 0) await sleep(1100); // Respetar estrictamente 1 req/seg de Nominatim
+                if (i > 0) await sleep(350);
                 coords = await geocodeAddress(dir, loc);
                 cacheDir.set(cacheKey, coords);
             }
@@ -1108,10 +1243,10 @@ router.post('/geocodificar-pendientes', async (req, res, next) => {
                     [coords.lat, coords.lng, p.cliente_id]
                 );
                 geocodificados++;
-                detalles.push({ id: p.id, numero: p.numero, ok: true, lat: coords.lat, lng: coords.lng, precision: coords.precision });
+                detalles.push({ id: p.id, numero: p.numero, ok: true, lat: coords.lat, lng: coords.lng, precision: coords.precision, fuente: coords.fuente });
             } else {
                 sinResultados++;
-                detalles.push({ id: p.id, numero: p.numero, ok: false, motivo: 'No encontrado en OpenStreetMap' });
+                detalles.push({ id: p.id, numero: p.numero, ok: false, motivo: 'No encontrado en mapas' });
             }
         }
 
@@ -1169,6 +1304,106 @@ router.post('/:id/comprobante-entrega', async (req, res, next) => {
         });
 
         res.json({ ok: true, remito: actualizado });
+    } catch (err) { next(err); }
+});
+
+/**
+ * POST /api/remitos/asignar-lote-repartidor
+ * Asigna o desasigna en lote un repartidor a múltiples remitos (ej. por localidad/zona en el mapa)
+ */
+router.post('/asignar-lote-repartidor', async (req, res, next) => {
+    try {
+        const { remito_ids } = req.body || {};
+        if (!Array.isArray(remito_ids) || remito_ids.length === 0) {
+            return res.status(400).json({ error: 'Debe proporcionar al menos un ID de remito.' });
+        }
+
+        const ids = remito_ids.map(Number).filter((n) => Number.isFinite(n) && n > 0);
+        if (ids.length === 0) {
+            return res.status(400).json({ error: 'IDs de remitos inválidos.' });
+        }
+
+        const rawDriverId = req.body.repartidor_asignado_id !== undefined
+            ? req.body.repartidor_asignado_id
+            : req.body.assignedDriverId;
+        const driverId = (rawDriverId === null || rawDriverId === '' || rawDriverId === undefined)
+            ? null
+            : Number(rawDriverId);
+
+        let driverUser = null;
+        if (driverId !== null) {
+            if (!Number.isFinite(driverId) || driverId <= 0) {
+                return res.status(400).json({ error: 'ID de repartidor inválido.' });
+            }
+            driverUser = await db.one('SELECT id, nombre FROM usuarios WHERE id = $1 AND activo = true', [driverId]);
+            if (!driverUser) {
+                return res.status(404).json({ error: 'Usuario repartidor no encontrado o inactivo.' });
+            }
+        }
+
+        const { rowCount } = await db.run(
+            'UPDATE remitos SET repartidor_asignado_id = $1 WHERE id = ANY($2::int[])',
+            [driverId, ids]
+        );
+
+        AuditService.registrar({
+            usuario_id: req.usuario.id,
+            accion: 'ASIGNO_REPARTIDOR_LOTE',
+            entidad: 'remitos',
+            detalles: {
+                remito_ids: ids,
+                repartidor_nuevo_id: driverId,
+                repartidor_nombre: driverUser?.nombre || 'Sin asignar',
+                actualizados: rowCount
+            },
+            ip_origen: AuditService.extraerIp(req)
+        }).catch(() => {});
+
+        emitirEventoDeposito('remito:repartidor_asignado', {
+            batch: true,
+            remito_ids: ids,
+            repartidor_asignado_id: driverId,
+            repartidor_nombre: driverUser?.nombre || null
+        });
+
+        if (driverId && rowCount > 0) {
+            PushService.enviarAUsuario(driverId, {
+                titulo: '🚚 Pedidos asignados a tu ruta',
+                mensaje: `Se te asignaron ${rowCount} pedido(s) para entregar.`,
+                url: '/mi-ruta',
+                tag: 'ruta-lote'
+            }).catch(() => {});
+        }
+
+        res.json({
+            ok: true,
+            actualizados: rowCount,
+            repartidor_asignado_id: driverId,
+            repartidor_nombre: driverUser?.nombre || null
+        });
+    } catch (err) { next(err); }
+});
+
+/**
+ * POST /api/remitos/:id/tracking-token
+ * Genera o devuelve el token público de seguimiento del pedido
+ */
+router.post('/:id/tracking-token', async (req, res, next) => {
+    try {
+        const remitoId = Number(req.params.id);
+        if (!remitoId) return res.status(400).json({ error: 'ID de remito inválido.' });
+
+        const remito = await db.one('SELECT id, numero, tracking_token FROM remitos WHERE id = $1', [remitoId]);
+        if (!remito) return res.status(404).json({ error: 'Remito no encontrado.' });
+
+        if (remito.tracking_token) {
+            return res.json({ tracking_token: remito.tracking_token });
+        }
+
+        const nuevoToken = crypto.randomBytes(6).toString('hex');
+        await db.run('UPDATE remitos SET tracking_token = $1 WHERE id = $2', [nuevoToken, remitoId]);
+
+        res.json({ tracking_token: nuevoToken });
     } catch (err) { next(err); }
 });
 

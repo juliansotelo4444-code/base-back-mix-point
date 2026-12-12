@@ -20,15 +20,23 @@ router.get('/recetas', async (req, res, next) => {
             ORDER BY r.nombre ASC
         `);
 
+        const todosIngredientes = recetas.length > 0 ? await db.all(`
+            SELECT ri.*, p.nombre as ingrediente_nombre, p.codigo as ingrediente_codigo,
+                   p.unidad_medida, p.stock_actual as ingrediente_stock, p.precio_compra as ingrediente_costo
+            FROM receta_ingredientes ri
+            JOIN productos p ON p.id = ri.producto_ingrediente_id
+            WHERE ri.receta_id = ANY($1::int[])
+            ORDER BY ri.porcentaje DESC
+        `, [recetas.map((r) => r.id)]) : [];
+
+        const ingPorReceta = new Map();
+        for (const ing of todosIngredientes) {
+            const lista = ingPorReceta.get(ing.receta_id) || [];
+            lista.push(ing);
+            ingPorReceta.set(ing.receta_id, lista);
+        }
         for (const r of recetas) {
-            r.ingredientes = await db.all(`
-                SELECT ri.*, p.nombre as ingrediente_nombre, p.codigo as ingrediente_codigo,
-                       p.unidad_medida, p.stock_actual as ingrediente_stock, p.precio_compra as ingrediente_costo
-                FROM receta_ingredientes ri
-                JOIN productos p ON p.id = ri.producto_ingrediente_id
-                WHERE ri.receta_id = $1
-                ORDER BY ri.porcentaje DESC
-            `, [r.id]);
+            r.ingredientes = ingPorReceta.get(r.id) || [];
         }
 
         res.json(recetas);

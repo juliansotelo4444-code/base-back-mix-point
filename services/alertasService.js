@@ -1,4 +1,5 @@
 const db = require('../db/pool');
+const PushService = require('./pushService');
 
 /**
  * Servicio centralizado de alertas y notificaciones del sistema
@@ -53,6 +54,13 @@ class AlertasService {
                     this.notificarCanalExterno(titulo, mensaje).catch(err => {
                         console.error('Error enviando notificación externa:', err.message);
                     });
+
+                    PushService.enviarARoles(['admin', 'administracion', 'deposito'], {
+                        titulo,
+                        mensaje,
+                        url: '/productos',
+                        tag: `stock-${producto.id}`
+                    }).catch(() => {});
                 }
             }
         } catch (err) {
@@ -74,12 +82,21 @@ class AlertasService {
     /**
      * Registra una notificación genérica (conciliación, sincronización, etc.)
      */
-    static async registrarNotificacion({ tipo, titulo, mensaje, nivel = 'info', referencia_tipo = null, referencia_id = null }) {
+    static async registrarNotificacion({ tipo, titulo, mensaje, nivel = 'info', referencia_tipo = null, referencia_id = null, enviarPush = true }) {
         try {
             await db.run(`
                 INSERT INTO notificaciones (tipo, titulo, mensaje, nivel, referencia_tipo, referencia_id, leida)
                 VALUES ($1, $2, $3, $4, $5, $6, false)
             `, [tipo, titulo, mensaje, nivel, referencia_tipo, referencia_id]);
+
+            if (enviarPush) {
+                PushService.enviarARoles(['admin', 'administracion'], {
+                    titulo,
+                    mensaje,
+                    url: '/',
+                    tag: `alerta-${tipo || 'sistema'}`
+                }).catch(() => {});
+            }
         } catch (err) {
             console.error('Error al registrar notificación:', err);
         }
@@ -206,7 +223,15 @@ class AlertasService {
                 mensaje: `Total: ${fmtDinero(total)} · Tel: ${telefono} · Dirección: ${direccion}`,
                 nivel: 'info',
                 referencia_tipo: 'pedido_web',
-                referencia_id: pedido.id || null
+                referencia_id: pedido.id || null,
+                enviarPush: false
+            }).catch(() => {});
+
+            PushService.enviarARoles(['admin', 'ventas', 'deposito', 'administracion'], {
+                titulo: `🛒 Nuevo Pedido #${numero}`,
+                mensaje: `${cliente} · ${fmtDinero(total)}${zona ? ` (${zona})` : ''}`,
+                url: '/pedidos-web',
+                tag: `pedido-${numero}`
             }).catch(() => {});
 
             // 2. Telegram Bot
