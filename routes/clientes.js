@@ -10,7 +10,9 @@ router.get('/', async (req, res, next) => {
     try {
         const { q, activo } = req.query;
         let sql = `
-            SELECT c.*,
+            SELECT c.id, c.razon_social, c.cuit, c.condicion_iva, c.direccion, c.localidad,
+                   c.telefono, c.email, c.lista_precio, c.saldo_cuenta, c.limite_credito,
+                   c.plazo_dias, c.segmento, c.observaciones, c.activo, c.lat, c.lng,
                    COALESCE(
                        (SELECT MAX(mc.fecha) FROM movimientos_cuenta mc WHERE mc.entidad_tipo = 'cliente' AND mc.entidad_id = c.id AND mc.tipo = 'cargo'),
                        (SELECT MAX(r.fecha::timestamp) FROM remitos r WHERE r.cliente_id = c.id AND r.estado NOT IN ('anulado', 'cancelado'))

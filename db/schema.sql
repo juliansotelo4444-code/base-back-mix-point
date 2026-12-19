@@ -669,6 +669,24 @@ CREATE INDEX IF NOT EXISTS idx_remitos_zona_entrega ON remitos(zona_entrega);
 CREATE INDEX IF NOT EXISTS idx_remitos_franja_horaria ON remitos(franja_horaria);
 CREATE INDEX IF NOT EXISTS idx_remitos_ruta_predeterminada ON remitos(ruta_predeterminada_id);
 
+-- Migración única: habilitar permiso /logistica a usuarios no-repartidor que ya tenían permisos explícitos de depósito o reparto
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM configuracion_sistema WHERE clave = 'migracion_permiso_logistica_v1') THEN
+        UPDATE usuarios
+        SET permisos = permisos || '["/logistica"]'::jsonb
+        WHERE rol IN ('admin', 'deposito', 'administracion', 'ventas')
+          AND jsonb_typeof(permisos) = 'array'
+          AND jsonb_array_length(permisos) > 0
+          AND (permisos ? '/deposito-kanban' OR permisos ? '/mi-ruta')
+          AND NOT (permisos ? '/logistica');
+
+        INSERT INTO configuracion_sistema (clave, valor)
+        VALUES ('migracion_permiso_logistica_v1', 'true')
+        ON CONFLICT (clave) DO NOTHING;
+    END IF;
+END $$;
+
 
 
 

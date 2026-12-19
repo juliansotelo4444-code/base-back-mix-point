@@ -197,9 +197,20 @@ router.post('/categorias', async (req, res, next) => {
 
 router.get('/', async (req, res, next) => {
     try {
-        const { q, activo, bajo_stock, categoria_id } = req.query;
+        const { q, activo, bajo_stock, categoria_id, compact } = req.query;
+        const incluirImagen = compact !== '1';
+        const columnas = [
+            'p.id', 'p.codigo', 'p.nombre', 'p.descripcion', 'p.categoria_id',
+            'p.unidad_medida', 'p.precio_compra', 'p.precio_venta',
+            'p.precio_5kg', 'p.precio_10kg', 'p.precio_25kg', 'p.precio_30kg',
+            'p.precio_oferta', 'p.stock_actual', 'p.stock_minimo', 'p.activo',
+            'p.destacado_carrusel', 'p.badge_carrusel', 'p.orden_carrusel',
+            'c.nombre as categoria_nombre'
+        ];
+        if (incluirImagen) columnas.push('p.imagen');
+
         let sql = `
-            SELECT p.*, c.nombre as categoria_nombre
+            SELECT ${columnas.join(', ')}
             FROM productos p
             LEFT JOIN categorias_producto c ON c.id = p.categoria_id
             WHERE 1=1

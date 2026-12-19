@@ -23,10 +23,46 @@ function getFechaHoyBuenosAires() {
 const router = express.Router();
 router.use(requireAuth);
 
+async function obtenerRemitoCompleto(remitoId) {
+    const remito = await db.one(`
+        SELECT r.*, c.razon_social as cliente_nombre, c.cuit as cliente_cuit,
+               c.condicion_iva as cliente_condicion_iva, c.direccion as cliente_direccion,
+               c.localidad as cliente_localidad, c.telefono as cliente_telefono, c.email as cliente_email,
+               c.lat as cliente_lat, c.lng as cliente_lng,
+               COALESCE(r.lat, c.lat) as lat,
+               COALESCE(r.lng, c.lng) as lng,
+               rep.nombre as repartidor_nombre, rep.email as repartidor_email,
+               rp.nombre as ruta_nombre,
+               COALESCE(r.estado_pago, 'pendiente') as estado_pago,
+               (r.estado_pago = 'pagado' OR EXISTS (
+                   SELECT 1 FROM conciliaciones_bancarias cb 
+                   WHERE cb.remito_id = r.id AND cb.estado = 'conciliado'
+               )) as pago_validado
+        FROM remitos r
+        JOIN clientes c ON c.id = r.cliente_id
+        LEFT JOIN usuarios rep ON rep.id = r.repartidor_asignado_id
+        LEFT JOIN rutas_predeterminadas rp ON rp.id = r.ruta_predeterminada_id
+        WHERE r.id = $1
+    `, [remitoId]);
+    if (!remito) return null;
+
+    const items = await db.all(`
+        SELECT ri.*, p.nombre as producto_nombre, p.codigo as producto_codigo, p.unidad_medida,
+               l.numero_lote, l.fecha_vencimiento
+        FROM remito_items ri
+        JOIN productos p ON p.id = ri.producto_id
+        LEFT JOIN lotes l ON l.id = ri.lote_id
+        WHERE ri.remito_id = $1
+        ORDER BY ri.id ASC
+    `, [remitoId]);
+
+    return { ...remito, items };
+}
+
 router.get('/', async (req, res, next) => {
     try {
         res.set('Cache-Control', 'no-store, no-cache, must-revalidate, private');
-        const { cliente_id, desde, hasta, estado, estado_pago } = req.query;
+        const { cliente_id, desde, hasta, estado, estado_pago, q, limit } = req.query;
         const repartidorFiltro = req.query.repartidor_asignado_id ?? req.query.assignedDriverId ?? req.query.assigned_driver_id;
         let sql = `
             SELECT r.id, r.numero, r.cliente_id, r.fecha, r.direccion_entrega, r.estado,
@@ -83,7 +119,17 @@ router.get('/', async (req, res, next) => {
                 }
             }
         }
+        if (q && String(q).trim()) {
+            const term = `%${String(q).trim()}%`;
+            params.push(term, term, term, term);
+            sql += ` AND (r.numero ILIKE $${params.length - 3} OR c.razon_social ILIKE $${params.length - 2} OR r.direccion_entrega ILIKE $${params.length - 1} OR c.localidad ILIKE $${params.length})`;
+        }
         sql += ' ORDER BY r.fecha DESC, r.id DESC';
+        if (limit !== undefined && limit !== '') {
+            const lim = Math.min(500, Math.max(1, Number(limit) || 100));
+            params.push(lim);
+            sql += ` LIMIT $${params.length}`;
+        }
 
         res.json(await db.all(sql, params));
     } catch (err) { next(err); }
@@ -92,39 +138,9 @@ router.get('/', async (req, res, next) => {
 router.get('/:id', async (req, res, next) => {
     try {
         res.set('Cache-Control', 'no-store, no-cache, must-revalidate, private');
-        const remito = await db.one(`
-            SELECT r.*, c.razon_social as cliente_nombre, c.cuit as cliente_cuit,
-                   c.condicion_iva as cliente_condicion_iva, c.direccion as cliente_direccion,
-                   c.localidad as cliente_localidad, c.telefono as cliente_telefono, c.email as cliente_email,
-                   c.lat as cliente_lat, c.lng as cliente_lng,
-                   COALESCE(r.lat, c.lat) as lat,
-                   COALESCE(r.lng, c.lng) as lng,
-                   rep.nombre as repartidor_nombre, rep.email as repartidor_email,
-                   rp.nombre as ruta_nombre,
-                   COALESCE(r.estado_pago, 'pendiente') as estado_pago,
-                   (r.estado_pago = 'pagado' OR EXISTS (
-                       SELECT 1 FROM conciliaciones_bancarias cb 
-                       WHERE cb.remito_id = r.id AND cb.estado = 'conciliado'
-                   )) as pago_validado
-            FROM remitos r
-            JOIN clientes c ON c.id = r.cliente_id
-            LEFT JOIN usuarios rep ON rep.id = r.repartidor_asignado_id
-            LEFT JOIN rutas_predeterminadas rp ON rp.id = r.ruta_predeterminada_id
-            WHERE r.id = $1
-        `, [req.params.id]);
-        if (!remito) return res.status(404).json({ error: 'Remito no encontrado.' });
-
-        const items = await db.all(`
-            SELECT ri.*, p.nombre as producto_nombre, p.codigo as producto_codigo, p.unidad_medida,
-                   l.numero_lote, l.fecha_vencimiento
-            FROM remito_items ri
-            JOIN productos p ON p.id = ri.producto_id
-            LEFT JOIN lotes l ON l.id = ri.lote_id
-            WHERE ri.remito_id = $1
-            ORDER BY ri.id ASC
-        `, [req.params.id]);
-
-        res.json({ ...remito, items });
+        const remitoCompleto = await obtenerRemitoCompleto(req.params.id);
+        if (!remitoCompleto) return res.status(404).json({ error: 'Remito no encontrado.' });
+        res.json(remitoCompleto);
     } catch (err) { next(err); }
 });
 
@@ -652,38 +668,10 @@ router.put('/:id', async (req, res, next) => {
             numero: remitoExistente.numero
         });
 
-        // Obtener remito actualizado con cliente e ítems
+        // Obtener remito actualizado con la misma consulta canónica usada en GET /:id
         res.set('Cache-Control', 'no-store, no-cache, must-revalidate, private');
-        const actualizado = await db.one(`
-            SELECT r.*, c.razon_social as cliente_nombre, c.cuit as cliente_cuit,
-                   c.condicion_iva as cliente_condicion_iva, c.direccion as cliente_direccion,
-                   c.localidad as cliente_localidad, c.telefono as cliente_telefono, c.email as cliente_email,
-                   COALESCE(r.lat, c.lat) as lat, COALESCE(r.lng, c.lng) as lng,
-                   rep.nombre as repartidor_nombre, rep.email as repartidor_email,
-                   rp.nombre as ruta_nombre,
-                   COALESCE(r.estado_pago, 'pendiente') as estado_pago,
-                   (r.estado_pago = 'pagado' OR EXISTS (
-                       SELECT 1 FROM conciliaciones_bancarias cb 
-                       WHERE cb.remito_id = r.id AND cb.estado = 'conciliado'
-                   )) as pago_validado
-            FROM remitos r
-            JOIN clientes c ON c.id = r.cliente_id
-            LEFT JOIN usuarios rep ON rep.id = r.repartidor_asignado_id
-            LEFT JOIN rutas_predeterminadas rp ON rp.id = r.ruta_predeterminada_id
-            WHERE r.id = $1
-        `, [remitoId]);
-
-        const itemsActualizados = await db.all(`
-            SELECT ri.*, p.nombre as producto_nombre, p.codigo as producto_codigo, p.unidad_medida,
-                   l.numero_lote, l.fecha_vencimiento
-            FROM remito_items ri
-            JOIN productos p ON p.id = ri.producto_id
-            LEFT JOIN lotes l ON l.id = ri.lote_id
-            WHERE ri.remito_id = $1
-            ORDER BY ri.id ASC
-        `, [remitoId]);
-
-        res.json({ ...actualizado, items: itemsActualizados });
+        const actualizadoCompleto = await obtenerRemitoCompleto(remitoId);
+        res.json(actualizadoCompleto);
     } catch (err) {
         next(err);
     }
